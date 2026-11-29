@@ -1405,14 +1405,26 @@ function _gmSplitFirst(text) {
   if (i >= lines.length) return { first: '', rest: '' };
   return { first: lines[i], rest: lines.slice(i + 1).join('\n').replace(/^\n+/, '') };
 }
+// claimers anywhere in this todo's subtree, for the list row: "👤 name" or "👤 name +2"
+function _gmClaimTag(it) {
+  if (!_gmClaimState.size) return '';
+  const names = [];
+  (function walk(n) {
+    const c = n.id ? _gmClaimState.get(n.id) : null;
+    if (c) { const nm = c.name || '?'; if (names.indexOf(nm) < 0) names.push(nm); }
+    (n.children || []).forEach(walk);
+  })(it);
+  if (!names.length) return '';
+  return '👤 ' + names[0] + (names.length > 1 ? ' +' + (names.length - 1) : '') + '  ';
+}
 // -> { icon, title, meta, bodyItem } ; bodyItem = what the opened view renders
 function _gmItemInfo(it) {
   if (it.type === 'todo') {
     const kids = !!(it.children && it.children.length);
-    if (!kids) return { icon: it.emoji || '📊', title: _gmPlainTitle(_i18n(it.label) || '') || '(უსახელო)', meta: _gmSliderValue(it) + '%', bodyItem: it };
+    if (!kids) return { icon: it.emoji || '📊', title: _gmPlainTitle(_i18n(it.label) || '') || '(უსახელო)', meta: _gmClaimTag(it) + _gmSliderValue(it) + '%', bodyItem: it };
     const c = kids ? _gmTodoCount(it) : null;
     return { icon: _gmTodoIsDone(it) ? '✅' : '⬜', title: _gmPlainTitle(_i18n(it.label) || '') || '(უსახელო)',
-             meta: kids ? c.done + '/' + c.total : '', bodyItem: it };
+             meta: _gmClaimTag(it) + (kids ? c.done + '/' + c.total : ''), bodyItem: it };
   }
   let first = '', body = it, hasBody = false;
   if (it.segments && it.segments.length) {
