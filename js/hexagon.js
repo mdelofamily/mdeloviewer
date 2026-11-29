@@ -23,6 +23,8 @@
   var HX_GAP = 33;                   // distance between neighbouring hex centres along the arc, px
   var HX_SPAN = 80;                  // preferred arc span, degrees (centred on 135deg)
   var HX_RMIN = 64;                  // smallest ring radius, px
+  var HX_R_SLOTS = 4;                // ring radius stops growing after this many slots; extra slots spread wider along the same radius
+  var HX_MAX_SPAN = 110;             // max total arc span, degrees (was 88)
   var HX_CY_FROM_BOTTOM = 33;        // quest button: bottom 14px + 38/2 -> centre line shared with the launcher
   var HX_MAX_BTNS = 30;              // = panels.buttons limit (30)
   var HX_VISIBLE = 5;                // slots shown at once; the rest is reached by scrolling
@@ -579,9 +581,10 @@
   function _arc(n) {
     var cx = _baseW - 14 - HX_CW / 2, cy = _baseH - HX_CY_FROM_BOTTOM;
     var rMax = Math.max(HX_RMIN, Math.min(cx - HX_W / 2 - 6, cy - HX_H / 2 - 6 - 56));   // 56 = top bar clearance
-    var R = n > 1 ? (n - 1) * HX_GAP / (HX_SPAN * Math.PI / 180) : HX_RMIN;
+    var nr = Math.min(n, HX_R_SLOTS);
+    var R = nr > 1 ? (nr - 1) * HX_GAP / (HX_SPAN * Math.PI / 180) : HX_RMIN;
     R = Math.min(Math.max(R, HX_RMIN), rMax);
-    var step = n > 1 ? Math.min(HX_GAP / R * 180 / Math.PI, 88 / (n - 1)) : 0;   // degrees
+    var step = n > 1 ? Math.min(HX_GAP / R * 180 / Math.PI, HX_MAX_SPAN / (n - 1)) : 0;   // degrees
     return { R: R, step: step };
   }
 
