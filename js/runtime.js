@@ -1407,15 +1407,18 @@ function _gmSplitFirst(text) {
 }
 // claimers anywhere in this todo's subtree, for the list row: "👤 name" or "👤 name +2"
 function _gmClaimTag(it) {
-  if (!_gmClaimState.size) return '';
+  const ini = it.init && it.init.id ? it.init : null;   // creator of the todo, if recorded
   const names = [];
-  (function walk(n) {
+  if (_gmClaimState.size) (function walk(n) {
     const c = n.id ? _gmClaimState.get(n.id) : null;
-    if (c) { const nm = c.name || '?'; if (names.indexOf(nm) < 0) names.push(nm); }
+    if (c && !(ini && c.by === ini.id)) { const nm = c.name || '?'; if (names.indexOf(nm) < 0) names.push(nm); }
     (n.children || []).forEach(walk);
   })(it);
-  if (!names.length) return '';
-  return '👤 ' + names[0] + (names.length > 1 ? ' +' + (names.length - 1) : '') + '  ';
+  if (!ini) {   // no initiator on record: old format (👤 first claimer +N)
+    if (!names.length) return '';
+    return '👤 ' + names[0] + (names.length > 1 ? ' +' + (names.length - 1) : '') + '  ';
+  }
+  return '⭐ ' + (ini.name || '?') + '  ' + (names.length ? '🤝 ' + names[0] + (names.length > 1 ? ' +' + (names.length - 1) : '') + '  ' : '');
 }
 // -> { icon, title, meta, bodyItem } ; bodyItem = what the opened view renders
 function _gmItemInfo(it) {
@@ -3561,7 +3564,7 @@ async function _gmTodoClaim(root, id, opts) {   // opts.linkedId = id of the twi
   _gmTwinDirty = true;
   return { ok: true, labels: pre.labels };
 }
-// release: the claimer (any tier) or resident+. -> { ok:true, by, labels } | { ok:false, reason, by?, at? }
+// release: the claimer (any tier), the todo's initiator, or resident+. -> { ok:true, by, labels } | { ok:false, reason, by?, at? }
 // reasons: login offline notfound network not_claimed inherited forbidden save
 async function _gmTodoRelease(root, id) {
   var pre = _gmClaimPre(root, id); if (pre.fail) return pre.fail;
@@ -3575,7 +3578,8 @@ async function _gmTodoRelease(root, id) {
     return { ok: false, reason: 'not_claimed' };
   }
   var mine = c.by === window.myUserId();
-  if (!mine && !(typeof window._tierAtLeast === 'function' && window._tierAtLeast('resident'))) {
+  var isInit = !!(root && root.init && root.init.id && root.init.id === window.myUserId());   // creator of this todo
+  if (!mine && !isInit && !(typeof window._tierAtLeast === 'function' && window._tierAtLeast('resident'))) {
     return { ok: false, reason: 'forbidden', by: c.name };
   }
   try {
@@ -3611,7 +3615,9 @@ function _gmBuildTodoTree(root, opts) {
       const cl = r.n.id ? _gmClaimState.get(r.n.id) : null;
       _gmTwinEnsure();
       const ts = cl && cl.linked ? _gmTwinStat.get(r.n.id) : null;
-      r.by.textContent = cl ? ((cl.name || '?') + (ts && ts !== 'ok' ? ' ⚠' : '')) : '';
+      const iniTxt = r.n.init && r.n.init.name ? '⭐ ' + r.n.init.name : '';
+      const clTxt = cl ? ((cl.name || '?') + (ts && ts !== 'ok' ? ' ⚠' : '')) : '';
+      r.by.textContent = iniTxt && clTxt ? iniTxt + ' · ' + clTxt : (iniTxt || clTxt);
     });
   }
   function toggle(n) {

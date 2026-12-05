@@ -2963,6 +2963,7 @@ async function _tmTodoCreate(args) {
   if (_tmNameClash(node, name)) { _tmNameClashMsg('todo', name); return; }
   if (!node.items) node.items = [];
   var item = { type: 'todo', id: _tmTodoNewId(null), label: { ka: name, en: '' }, checked: false };
+  var ini0 = _tmInitiator(); if (ini0) item.init = ini0;
   if (emoji && emoji !== '📋') item.emoji = emoji;
   node.items.push(item);
   var newIdx = node.items.length - 1;
@@ -2993,6 +2994,11 @@ var _TM_TODO_MAX_NODES = 40, _TM_TODO_MAX_LEVEL = 3;
 function _tmTodoKa(label) { return (typeof label === 'string') ? label : ((label && label.ka) || ''); }
 function _tmTodoEn(label) { return (label && typeof label === 'object') ? (label.en || '') : ''; }
 
+// initiator = who created the todo (descriptive only: shown on the list row, lets them release others' claims)
+function _tmInitiator() {
+  var id = typeof window.myUserId === 'function' ? window.myUserId() : null;
+  return id ? { id: id, name: (typeof window.myDisplayName === 'function' && window.myDisplayName()) || '' } : null;
+}
 function _tmTodoNewId(used) {
   var id;
   do { id = 'todo_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6); } while (used && used[id]);
@@ -3093,6 +3099,7 @@ function _tmTodoBuild(ctx, rows) {
     stack[rows[i].level] = nd;
   }
   var root = Object.assign({}, item || {}, { type: 'todo', id: nodes[0].id, label: nodes[0].label });
+  if (!item && !root.init) { var ini1 = _tmInitiator(); if (ini1) root.init = ini1; }   // brand-new todo from /რედ
   if (root.checked === undefined) root.checked = false;
   if (nodes[0].children) root.children = nodes[0].children; else delete root.children;
   return { item: root, count: rows.length };
@@ -3280,6 +3287,7 @@ function _tmClaimLs(node) {
       var st = isSl ? '📊' : (window.menuTodoIsDone(n) ? '✅' : '⬜');
       var cl = n.id ? claims.get(n.id) : null;
       _tmL('tnf', '  '.repeat(depth) + '[' + path + '] ' + st + ' ' + (_tmTodoKa(n.label) || '(უსახელო)') +
+        (depth === 0 && n.init && n.init.name ? '  ⭐ ' + n.init.name : '') +
         (kids ? '  (' + c.done + '/' + c.total + ')' : (isSl ? '  (' + window.menuSliderValue(n) + '%)' : '')) +
         (cl ? '  👤 ' + (cl.name || '?') + _tmClaimTag(n.id, cl) : ''));
       (n.children || []).forEach(function (ch, k) { walk(ch, path + '.' + k, depth + 1); });
@@ -3303,7 +3311,7 @@ function _tmClaimTwinCopy(target) {
   function cp(x, isRoot) {
     var lab = x.label;
     var o = { id: _tmTodoNewId(used), label: { ka: _tmTodoKa(lab), en: (lab && typeof lab === 'object' && lab.en) || '' } };
-    if (isRoot) { o.type = 'todo'; o.checked = false; o.claimOf = target.id; if (x.emoji) o.emoji = x.emoji; }
+    if (isRoot) { o.type = 'todo'; o.checked = false; o.claimOf = target.id; if (x.emoji) o.emoji = x.emoji; var ini2 = _tmInitiator(); if (ini2) o.init = ini2; }
     if (x.children && x.children.length) o.children = x.children.map(function (c) { return cp(c, false); });
     return o;
   }
@@ -3324,7 +3332,7 @@ function _tmClaimFail(res, release) {
     case 'own_descendant':  _tmL('ter', '✗ ქვედა დონეზე ' + q(res.at) + ' შენ გაქვს აღებული — ჯერ /აღება უარი'); break;
     case 'not_claimed':     _tmL('ter', '✗ ეს რიგი აღებული არ არის'); break;
     case 'inherited':       _tmL('ter', '✗ ცალკე არ არის აღებული — ზედა დონე ' + q(res.at) + ' აიღო: ' + res.by + ' (გაათავისუფლე ის)'); break;
-    case 'forbidden':       _tmL('ter', '✗ ' + res.by + '-ის აღებას მხოლოდ თვითონ ან resident+ ათავისუფლებს'); break;
+    case 'forbidden':       _tmL('ter', '✗ ' + res.by + '-ის აღებას მხოლოდ თვითონ, ამ todo-ს ინიციატორი ან resident+ ათავისუფლებს'); break;
     case 'save':            _tmL('ter', '✗ ვერ შეინახა' + (res.status ? ' (' + res.status + ')' : '') + (res.msg ? ': ' + res.msg : '')); break;
     default:                _tmL('ter', '✗ ვერ შესრულდა (' + (res.reason || '?') + ')');
   }
