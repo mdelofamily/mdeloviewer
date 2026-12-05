@@ -1448,14 +1448,47 @@ function _gmItemInfo(it) {
   if (!hasBody) body = { type: 'text', label: first };   // one-line item: the opened view shows that line
   return { icon: it.emoji || '•', title: _gmPlainTitle(first) || '(უსახელო)', meta: '', bodyItem: body };
 }
+// ‹ back button, fixed next to the ✕ (top-right). One level up = same as tapping the previous crumb.
+// Created from JS so the viewer.html / index.html templates stay untouched.
+function _gmEnsureBackBtn() {
+  let b = document.getElementById('gmBackBtn');
+  if (b) return b;
+  const gm = document.getElementById('gameMenu');
+  if (!gm) return null;
+  const st = document.createElement('style');
+  st.textContent =
+    '.gmBack{position:fixed;top:8px;right:48px;z-index:41;width:30px;height:30px;padding:0 0 2px;border-radius:50%;' +
+    'border:0.5px solid rgba(139,148,158,0.45);background:rgba(139,148,158,0.12);color:rgba(139,148,158,0.95);' +
+    'font-size:22px;line-height:1;cursor:pointer;display:none;align-items:center;justify-content:center;}' +
+    '.gmBack.on{display:flex;}#gameMenu.ov-open .gmBack{display:none;}';
+  document.head.appendChild(st);
+  b = document.createElement('button');
+  b.id = 'gmBackBtn'; b.className = 'gmBack'; b.type = 'button';
+  b.textContent = '‹'; b.setAttribute('aria-label', 'უკან');
+  gm.appendChild(b);
+  return b;
+}
 function _gmDrawBc(path) {
   const bc = document.getElementById('gmBreadcrumb');
+  const back = _gmEnsureBackBtn();
   if (path.length === 0) {
     bc.innerHTML = '';
     bc.classList.remove('visible');
+    bc.style.paddingRight = '';
+    if (back) back.classList.remove('on');
     return;
   }
   bc.classList.add('visible');
+  bc.style.paddingRight = '90px';   // clear the fixed ‹ and ✕
+  if (back) {
+    back.classList.add('on');
+    back.onclick = () => {
+      const k = path.length - 2;   // previous crumb; -1 = the menu root
+      if (k < 0) { _gmShowPanel((_gmCfg.menu || []), []); return; }
+      const p = path[k];
+      if (p.go) p.go(); else _gmShowPanel(p.nodes, path.slice(0, k + 1));
+    };
+  }
   bc.innerHTML = '';
   const root = document.createElement('span');
   root.className = 'gm-bc-part';
