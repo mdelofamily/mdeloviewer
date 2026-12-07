@@ -1330,6 +1330,12 @@ function _gmEnsureSyncStatusEl() {
   if (bc && bc.parentNode) bc.parentNode.insertBefore(el, bc);
   else if (panel && panel.parentNode) panel.parentNode.insertBefore(el, panel);
   el.onclick = function () {
+    var _rej = (typeof window.pendingRejectedList === 'function') ? window.pendingRejectedList() : [];
+    if (_rej.length && window.pendingCount() === 0) {   // only rejected entries are left: show why, then clear
+      if (typeof toast === 'function') toast('✗ უარყოფილი: ' + _rej.map(function (x) { return (x.entry && x.entry.label || '?') + ' (' + x.status + (x.msg ? ' ' + x.msg : '') + ')'; }).join('; ').slice(0, 300));
+      window.pendingRejectedClear();
+      return;
+    }
     if (!navigator.onLine || typeof window.pendingFlush !== 'function' || window.pendingCount() === 0) return;
     el.style.opacity = '0.5';
     (async () => {
@@ -1349,9 +1355,15 @@ function _gmUpdateSyncStatus() {
   var el = _gmEnsureSyncStatusEl();
   var n = (typeof window.pendingCount === 'function') ? window.pendingCount() : 0;
   var offline = !navigator.onLine;
+  var nRej = (typeof window.pendingRejectedList === 'function') ? window.pendingRejectedList().length : 0;
   el.style.opacity = '1';
-  if (!n && !offline) { el.style.display = 'none'; return; }
+  if (!n && !offline && !nRej) { el.style.display = 'none'; return; }
   el.style.display = 'flex';
+  if (!n && !offline && nRej) {
+    el.style.background = 'rgba(248,113,113,0.15)'; el.style.color = '#f87171'; el.style.cursor = 'pointer';
+    el.textContent = '⚠ ' + nRej + ' ცვლილება სერვერმა უარყო (დააჭირე — ნახვა)';
+    return;
+  }
   if (offline && n) {
     el.style.background = 'rgba(163,77,0,0.25)'; el.style.color = '#ffb066'; el.style.cursor = 'default';
     el.textContent = '📴 ოფლაინ — ' + n + ' ცვლილება queue-ში';
@@ -4418,7 +4430,62 @@ async function _pendingFlushOne(entry) {
   if (entry.kind === 'menuItem') return await window.menuOverrideSave(entry.payload.nodeId, entry.payload.fields);
   if (entry.kind === 'legend') return await window.legendOverrideSave(entry.payload.textKa, entry.payload.textEn);
   if (entry.kind === 'todo') return await _gmSaveTodoState(entry.payload.todoId, entry.payload.checked, entry.payload.value);
+  if (entry.kind === 'panel') return await _panelFlushOne(entry.payload);   // table `panels`: list panels AND hexagon rings
+  if (entry.kind === 'hud') {   // shared HUD row (hud.js exposes the upsert); until it does, treat as transient
+    if (typeof window.hudUpsertShared !== 'function') return { ok: false, status: 0, msg: 'hud.js ვერ მოიძებნა' };
+    var hr = await window.hudUpsertShared(entry.payload);
+    return hr === true ? true : { ok: false, status: (hr && hr.status) || 0, msg: (hr && hr.error) || 'HUD' };
+  }
   return { ok: false, status: 0, msg: 'უცნობი queue ტიპი: ' + entry.kind };
+}
+
+// ── `panels` writes from the queue (kind 'panel') ──
+// payload = { op:'save', row:{ panel_id, map_id, layout, title, title_en, icon, buttons, config? } }
+//         | { op:'delete', panel_id }
+// panel_id is generated on the client (crypto.randomUUID) so replaying a save is an idempotent
+// upsert (POST + merge-duplicates), never a duplicate row. A delete of a row that is already gone
+// is a success (PostgREST answers 204 either way). RLS (owner only) still decides on the server.
+async function _panelFlushOne(pl) {
+  try {
+    if (pl.op === 'delete') {
+      var d = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(pl.panel_id),
+        { method: 'DELETE', headers: _authHeaders() });
+      if (d.ok) return true;
+      return { ok: false, status: d.status, msg: (await d.text().catch(function () { return ''; })).slice(0, 150) };
+    }
+    var row = Object.assign({}, pl.row, { updated_at: new Date().toISOString() });
+    var r = await fetch(SUPA_URL + '/rest/v1/panels?on_conflict=panel_id', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
+      body: JSON.stringify(row)
+    });
+    if (r.ok) return true;
+    return { ok: false, status: r.status, msg: (await r.text().catch(function () { return ''; })).slice(0, 150) };
+  } catch (e) { return { ok: false, status: 0, msg: e.message }; }
+}
+
+// ── rejected entries ──
+// A failure is PERMANENT when the server understood the request and said no (400/403/404/409/422:
+// RLS, bad data, constraint). Those must not block the whole queue forever, so the entry moves to a
+// separate "rejected" list the user is told about. Everything else (no network, 401 expired token,
+// 408/429, 5xx, or an error object without a status) is TRANSIENT: flush stops and retries later.
+var _PENDING_REJ_KEY = 'mdelo_pending_rejected';
+function _pendingRejGet() { try { return JSON.parse(localStorage.getItem(_PENDING_REJ_KEY) || '[]'); } catch (e) { return []; } }
+function _pendingRejSet(a) { try { localStorage.setItem(_PENDING_REJ_KEY, JSON.stringify(a)); } catch (e) {} }
+function _pendingIsPermanent(res) {
+  var st = res && res.status;
+  return st === 400 || st === 403 || st === 404 || st === 409 || st === 422;
+}
+window.pendingRejectedList = function () { return _pendingRejGet(); };
+window.pendingRejectedClear = function () {
+  _pendingRejSet([]);
+  if (typeof _gmUpdateSyncStatus === 'function') _gmUpdateSyncStatus();
+};
+// after a flush that changed the server: re-read what the server now says (never throws)
+function _pendingRefreshAfterFlush() {
+  ['hexagonsLoad', 'panelsLoad', 'hudLoadShared'].forEach(function (fn) {
+    try { if (typeof window[fn] === 'function') { var r = window[fn](); if (r && r.catch) r.catch(function () {}); } } catch (e) {}
+  });
 }
 
 // Replays the whole queue in arrival order (oldest first). Stops at the
@@ -4428,8 +4495,8 @@ async function _pendingFlushOne(entry) {
 // so a page reload mid-flush never loses progress already made.
 window.pendingFlush = async function () {
   var arr = _pendingGet();
-  if (!arr.length) return { flushed: 0, remaining: 0, error: null };
-  var flushed = 0;
+  if (!arr.length) return { flushed: 0, remaining: 0, rejected: 0, error: null };
+  var flushed = 0, rejected = 0;
   while (arr.length) {
     var entry = arr[0];
     var res;
@@ -4438,12 +4505,23 @@ window.pendingFlush = async function () {
       arr.shift();
       flushed++;
       _pendingSet(arr);
+    } else if (_pendingIsPermanent(res)) {
+      // the server said no for good: park it in the rejected list and carry on with the rest
+      var rej = _pendingRejGet();
+      rej.push({ entry: entry, status: res.status, msg: res.msg || '', ts: Date.now() });
+      _pendingRejSet(rej);
+      arr.shift();
+      rejected++;
+      _pendingSet(arr);
     } else {
       _pendingSet(arr);
-      return { flushed: flushed, remaining: arr.length, error: res };
+      if (flushed || rejected) _pendingRefreshAfterFlush();
+      return { flushed: flushed, remaining: arr.length, rejected: rejected, error: res };
     }
   }
-  return { flushed: flushed, remaining: 0, error: null };
+  if (flushed || rejected) _pendingRefreshAfterFlush();
+  if (typeof _gmUpdateSyncStatus === 'function') _gmUpdateSyncStatus();
+  return { flushed: flushed, remaining: 0, rejected: rejected, error: null };
 };
 
 // ── /შენახვა /ჩატვირთვა — portable JSON snapshot of the pending queue ──
@@ -4579,6 +4657,7 @@ window.addEventListener('online', () => {
     window.pendingFlush().then((res) => {
       if (typeof toast !== 'function') return;
       if (res.flushed) toast('✓ ' + res.flushed + ' ცვლილება დასინქრონდა');
+      if (res.rejected) toast('⚠ ' + res.rejected + ' ცვლილება სერვერმა უარყო (მენიუს სინქ-ზოლზე დააჭირე)');
       if (res.remaining) toast('⚠ კიდევ ' + res.remaining + ' queue-ში — /შენახვა შესანახად');
     });
   });
