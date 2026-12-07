@@ -136,11 +136,11 @@
     hudRefresh();
   }
 
-  // one upsert covers create / edit / soft delete (all columns always present). true | { error }
-  async function _sharedUpsert(h, deleted) {
+  // POST one full huds row (create / edit / soft delete in one upsert).
+  // -> true | { error, status, network? } ; network:true = no answer from the server (offline / fetch failed)
+  async function _postSharedRow(row) {
     var sp = _supa();
-    if (!sp) return { error: 'კავშირი ვერ მოიძებნა' };
-    var row = { map_id: _mapId(), hud_id: h.id, name: h.name, items: h.items, deleted: !!deleted, updated_at: new Date().toISOString() };
+    if (!sp) return { error: 'კავშირი ვერ მოიძებნა', status: 0, network: true };
     try {
       var hdr = typeof _authHeaders === 'function' ? _authHeaders() : { 'apikey': sp.key, 'Authorization': 'Bearer ' + sp.key };
       var r = await fetch(sp.url + '/rest/v1/huds', {
@@ -150,8 +150,27 @@
       });
       if (r.ok) return true;
       var body = r.text ? await r.text().catch(function () { return ''; }) : '';
-      return { error: 'სერვერმა უარყო (' + r.status + ') ' + body.slice(0, 120) };
-    } catch (e) { return { error: 'ქსელი მიუწვდომელია — საერთო HUD ოფლაინ ვერ შეიცვლება' }; }
+      return { error: 'სერვერმა უარყო (' + r.status + ') ' + body.slice(0, 120), status: r.status };
+    } catch (e) { return { error: 'ქსელი მიუწვდომელია', status: 0, network: true }; }
+  }
+  // used by runtime.js's offline queue (kind 'hud'): row = the full huds row built at edit time
+  async function hudUpsertShared(row) { return _postSharedRow(row); }
+
+  // one upsert covers create / edit / soft delete (all columns always present). true | { error }
+  // Offline (or the request got no answer): the row goes into the pending queue (key = hud_id, so a later
+  // edit of the same HUD replaces the earlier one) and we report success; the caller updates the local
+  // copy + snapshot as usual and the sync bar shows the waiting change. Server refusals (RLS / 4xx) are NOT
+  // queued: they are returned as errors.
+  async function _sharedUpsert(h, deleted) {
+    var row = { map_id: _mapId(), hud_id: h.id, name: h.name, items: h.items, deleted: !!deleted, updated_at: new Date().toISOString() };
+    var canQueue = typeof window.pendingAdd === 'function';
+    var r = (navigator.onLine === false && canQueue) ? { network: true, error: 'ოფლაინ' } : await _postSharedRow(row);
+    if (r === true) return true;
+    if (r && r.network && canQueue) {
+      window.pendingAdd('hud', h.id, 'HUD ' + h.name, row);
+      return true;
+    }
+    return { error: (r && r.error) || 'შეცდომა' };
   }
 
   // ── stores: the commands below work on a "store" so local and shared HUDs share one implementation ──
@@ -504,4 +523,5 @@
   window.hudCommand = hudCommand;
   window.hudSharedCommand = hudSharedCommand;
   window.hudLoadShared = hudLoadShared;
+  window.hudUpsertShared = hudUpsertShared;   // offline queue (runtime.js, kind 'hud')
 })();
