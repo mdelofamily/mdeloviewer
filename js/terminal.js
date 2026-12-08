@@ -4128,7 +4128,7 @@ async function _tmPanel(args) {
   if (typeof window.panelsLoad !== 'function') { _tmL('ter', '✗ runtime.js-ში panelsLoad ვერ მოიძებნა'); return; }
   if (!(typeof window.myUserId === 'function' && window.myUserId())) { _tmL('ter', '✗ პანელებისთვის საჭიროა შესვლა — /ლოგინი'); return; }
   await window.panelsLoad();
-  if (window._panelsStale) _tmL('tdm', '⚠ ქეშიდან (ოფლაინ) — ნახვა შესაძლებელია, ცვლილებას ქსელი სჭირდება');
+  if (window._panelsStale) _tmL('tdm', '⚠ ქეშიდან (ოფლაინ) — ცვლილებები რიგში დადგება და ინტერნეტით დასინქრონდება');
   var list = window._panels || [];
   var sub = (args[0] || '').trim();
 
@@ -4143,7 +4143,6 @@ async function _tmPanel(args) {
   }
 
   if (sub === 'ახალი') {
-    if (window._panelsStale || !navigator.onLine) { _tmL('ter', '✗ ოფლაინ — ახალი პანელი ქსელს საჭიროებს'); return; }
     closeTerm(); window.panelEdit(null); return;
   }
 
@@ -4164,7 +4163,6 @@ async function _tmPanel(args) {
     return;
   }
   if (isEdit) {
-    if (window._panelsStale || !navigator.onLine) { _tmL('ter', '✗ ოფლაინ — რედაქტირებას ქსელი სჭირდება'); return; }
     closeTerm(); window.panelEdit(p); return;
   }
   closeTerm(); window.panelOpen(p);

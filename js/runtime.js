@@ -4454,6 +4454,22 @@ async function _panelFlushOne(pl) {
       return { ok: false, status: d.status, msg: (await d.text().catch(function () { return ''; })).slice(0, 150) };
     }
     var row = Object.assign({}, pl.row, { updated_at: new Date().toISOString() });
+    if (pl.exists) {
+      // the row is already on the server: PATCH (not an upsert), because the server's per-user limit check
+      // fires on INSERT even for an upsert that ends up updating. 0 rows back = gone/not ours -> permanent 404.
+      var pb = { title: row.title, title_en: row.title_en, icon: row.icon, buttons: row.buttons, updated_at: row.updated_at };
+      if (row.config !== undefined) pb.config = row.config;
+      var u = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(row.panel_id), {
+        method: 'PATCH',
+        headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHeaders()),
+        body: JSON.stringify(pb)
+      });
+      var ut = await u.text().catch(function () { return ''; });
+      if (!u.ok) return { ok: false, status: u.status, msg: ut.slice(0, 150) };
+      var ua = []; try { ua = JSON.parse(ut); } catch (e) {}
+      if (!ua || !ua.length) return { ok: false, status: 404, msg: 'პანელი სერვერზე აღარ არსებობს (ან უფლება არ გაქვს)' };
+      return true;
+    }
     var r = await fetch(SUPA_URL + '/rest/v1/panels?on_conflict=panel_id', {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
@@ -4463,6 +4479,47 @@ async function _panelFlushOne(pl) {
     return { ok: false, status: r.status, msg: (await r.text().catch(function () { return ''; })).slice(0, 150) };
   } catch (e) { return { ok: false, status: 0, msg: e.message }; }
 }
+
+// ── offline helpers shared by panels (runtime.js) and hexagons (hexagon.js) ──
+function _panelNewId() {
+  try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+    var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+  });
+}
+// p = { panel_id?, title, title_en?, icon?, buttons, config? }; exists = the row is already on the server.
+// Queues the save (key = panel_id: a later edit of the same panel replaces the earlier one) and returns the local row.
+window.panelQueueSave = function (layout, p, exists) {
+  var id = p.panel_id || _panelNewId();
+  var row = { panel_id: id, map_id: _MAP_ID, layout: layout, title: p.title, title_en: p.title_en || null,
+    icon: p.icon || null, buttons: p.buttons, updated_at: new Date().toISOString() };
+  if (p.config !== undefined) row.config = p.config;
+  window.pendingAdd('panel', id, (layout === 'ring' ? 'ჰექსაგონი ' : 'პანელი ') + p.title, { op: 'save', exists: !!exists, row: row });
+  return row;
+};
+// A panel created offline and deleted before it ever synced just disappears from the queue.
+window.panelQueueDelete = function (id, title) {
+  var pk = _pendingKeyFor('panel', id);
+  var cur = _pendingGet().find(function (e) { return e.pk === pk; });
+  if (cur && cur.payload && cur.payload.op === 'save' && cur.payload.exists === false) { window.pendingRemove(pk); return; }
+  window.pendingAdd('panel', id, 'წაშლა: ' + (title || ''), { op: 'delete', panel_id: id });
+};
+// Server rows + what is still waiting in the queue = what the user should see (never throws).
+window.panelsOverlayPending = function (rows, layout) {
+  var out = Array.isArray(rows) ? rows.slice() : [];
+  var q = []; try { q = window.pendingList(); } catch (e) {}
+  q.forEach(function (e) {
+    if (e.kind !== 'panel' || !e.payload) return;
+    var pl = e.payload;
+    if (pl.op === 'delete') { out = out.filter(function (x) { return x.panel_id !== pl.panel_id; }); return; }
+    var row = pl.row;
+    if (!row || row.layout !== layout || row.map_id !== _MAP_ID) return;
+    var i = out.findIndex(function (x) { return x.panel_id === row.panel_id; });
+    if (i >= 0) out[i] = Object.assign({}, out[i], row); else out.push(Object.assign({}, row));
+  });
+  out.sort(function (a, b) { return a.title < b.title ? -1 : a.title > b.title ? 1 : 0; });
+  return out;
+};
 
 // ── rejected entries ──
 // A failure is PERMANENT when the server understood the request and said no (400/403/404/409/422:
@@ -4667,7 +4724,7 @@ window.addEventListener('online', () => {
 // ── personal panels (stage I) ─────────────────────────────────────────────
 // A panel = a titled window of buttons; each button runs ONE terminal command
 // ("/...") or ONE saved macro. Stored in Supabase table `panels` (RLS: owner only),
-// cached read-only in localStorage for offline. The window reuses the dialogue
+// cached in localStorage for offline; offline edits go through the pending queue (kind 'panel'). The window reuses the dialogue
 // popup shell (#hsPopup) but has its own content model.
 //
 // No tier logic runs at press time in this file: execution goes through
@@ -4692,13 +4749,13 @@ window.panelsLoad = async function () {
       { headers: _authHeaders() });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     var rows = await r.json();
-    window._panels = Array.isArray(rows) ? rows : [];
+    window._panels = window.panelsOverlayPending(rows, 'list');   // server rows + not-yet-synced local changes
     try { localStorage.setItem(_panelsSnapKey(), JSON.stringify(window._panels)); } catch (e) {}
   } catch (e) {
     var snap = null;
     try { snap = JSON.parse(localStorage.getItem(_panelsSnapKey()) || 'null'); } catch (e2) {}
-    window._panels = Array.isArray(snap) ? snap : [];
-    window._panelsStale = true;   // read-only: saving needs the network
+    window._panels = window.panelsOverlayPending(Array.isArray(snap) ? snap : [], 'list');
+    window._panelsStale = true;   // came from the offline copy (edits are queued and sync later)
   }
   return window._panels;
 };
@@ -4719,22 +4776,54 @@ window.panelFind = function (q) {
 
 function _panelErr(r, body) { return { ok: false, status: r.status, msg: (body || '').slice(0, 150) }; }
 
-// p = { panel_id?, title, title_en?, icon?, buttons[] } → { ok:true, row } | { ok:false, status, msg }
+// same title already used by a panel or hexagon of this user (the server enforces it too; this is the offline pre-check)
+function _panelDupTitle(title, selfId) {
+  var hit = function (x) { return x && x.title === title && x.panel_id !== selfId; };
+  if ((window._panels || []).some(hit)) return true;
+  if (typeof window.hexagonFind === 'function' && !/^\d+$/.test(title)) { var h = window.hexagonFind(title); if (hit(h)) return true; }
+  return false;
+}
+async function _panelSaveQueued(p) {
+  if (_panelDupTitle(p.title, p.panel_id)) return { ok: false, status: 409, msg: 'duplicate' };
+  var list = window._panels || [];
+  var self = p.panel_id ? list.find(function (x) { return x.panel_id === p.panel_id; }) : null;
+  var row = window.panelQueueSave('list', { panel_id: p.panel_id, title: p.title, title_en: p.title_en, icon: p.icon, buttons: p.buttons }, !!(self && self.owner));
+  var i = list.findIndex(function (x) { return x.panel_id === row.panel_id; });
+  if (i >= 0) list[i] = Object.assign({}, list[i], row); else list.push(row);
+  list.sort(function (a, b) { return a.title < b.title ? -1 : a.title > b.title ? 1 : 0; });
+  window._panels = list;
+  try { localStorage.setItem(_panelsSnapKey(), JSON.stringify(list)); } catch (e) {}
+  return { ok: true, row: row, queued: true };
+}
+async function _panelDeleteQueued(panelId) {
+  var list = window._panels || [];
+  var self = list.find(function (x) { return x.panel_id === panelId; });
+  window.panelQueueDelete(panelId, self && self.title);
+  window._panels = list.filter(function (x) { return x.panel_id !== panelId; });
+  try { localStorage.setItem(_panelsSnapKey(), JSON.stringify(window._panels)); } catch (e) {}
+  return { ok: true, queued: true };
+}
+
+// p = { panel_id?, title, title_en?, icon?, buttons[] } → { ok:true, row, queued? } | { ok:false, status, msg }
+// Offline (or no answer from the server) the save goes into the pending queue and the local copy is updated.
 window.panelSave = async function (p) {
-  if (!navigator.onLine) return { ok: false, status: 0, msg: 'ოფლაინ — შენახვას ქსელი სჭირდება' };
+  if (!navigator.onLine) return _panelSaveQueued(p);
+  var body = {
+    title: p.title, title_en: p.title_en || null, icon: p.icon || null,
+    buttons: p.buttons, updated_at: new Date().toISOString()
+  };
+  var url = SUPA_URL + '/rest/v1/panels', method = 'POST';
+  if (p.panel_id) { method = 'PATCH'; url += '?panel_id=eq.' + encodeURIComponent(p.panel_id); }
+  else body.map_id = _MAP_ID;   // owner comes from the column default auth.uid()
+  var r;
   try {
-    var body = {
-      title: p.title, title_en: p.title_en || null, icon: p.icon || null,
-      buttons: p.buttons, updated_at: new Date().toISOString()
-    };
-    var url = SUPA_URL + '/rest/v1/panels', method = 'POST';
-    if (p.panel_id) { method = 'PATCH'; url += '?panel_id=eq.' + encodeURIComponent(p.panel_id); }
-    else body.map_id = _MAP_ID;   // owner comes from the column default auth.uid()
-    var r = await fetch(url, {
+    r = await fetch(url, {
       method: method,
       headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHeaders()),
       body: JSON.stringify(body)
     });
+  } catch (e) { return _panelSaveQueued(p); }   // no answer at all = offline in practice
+  try {
     var txt = await r.text().catch(function () { return ''; });
     if (!r.ok) return _panelErr(r, txt);
     var rows = []; try { rows = JSON.parse(txt); } catch (e) {}
@@ -4746,10 +4835,13 @@ window.panelSave = async function (p) {
 };
 
 window.panelDelete = async function (panelId) {
-  if (!navigator.onLine) return { ok: false, status: 0, msg: 'ოფლაინ — წაშლას ქსელი სჭირდება' };
+  if (!navigator.onLine) return _panelDeleteQueued(panelId);
+  var r;
   try {
-    var r = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(panelId),
+    r = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(panelId),
       { method: 'DELETE', headers: _authHeaders() });
+  } catch (e) { return _panelDeleteQueued(panelId); }
+  try {
     if (!r.ok) return _panelErr(r, await r.text().catch(function () { return ''; }));
     await window.panelsLoad();
     return { ok: true };
@@ -4888,7 +4980,7 @@ window.panelOpen = function (p) {
   if (window._panelsStale) {
     var st = document.createElement('div');
     st.style.cssText = 'font-size:11px;opacity:0.6;margin:0 0 6px;';
-    st.textContent = '⚠ ქეშიდან (ოფლაინ) — რედაქტირება ქსელს საჭიროებს';
+    st.textContent = '⚠ ქეშიდან (ოფლაინ) — ცვლილებები რიგში დადგება და ინტერნეტით დასინქრონდება';
     body.appendChild(st);
   }
   var btns = p.buttons || [];
@@ -5007,7 +5099,7 @@ window.panelEdit = function (p) {
         : (/limit/i.test(sres.msg || '') ? 'პანელების ლიმიტი (20) ამოიწურა' : ('✗ ვერ შეინახა — ' + (sres.msg || sres.status)));
       return;
     }
-    if (typeof toast === 'function') toast('✓ პანელი შენახულია');
+    if (typeof toast === 'function') toast(sres.queued ? '✓ შენახულია ოფლაინ — ინტერნეტით დასინქრონდება' : '✓ პანელი შენახულია');
     window.panelOpen(sres.row);
   }
   var bar = _panelSetBar([

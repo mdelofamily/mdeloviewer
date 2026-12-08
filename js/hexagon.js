@@ -13,6 +13,7 @@
 // _panelPress, _panelCheckAction, _panelBtnEl, _PANEL_BTN_CSS, _PANEL_IN_CSS,
 // openHsPopup/closeHsPopup, toast, _tmL, closeTerm).
 //
+// Offline: save/delete go through the pending queue (runtime.js, kind 'panel').
 // Per-device state (localStorage, per user + map): { on: bool, id: panel_id }.
 // "hidden" (drawing / keyboard) is transient and separate from "off" (state.on = false).
 (function (global) {
@@ -94,11 +95,12 @@
         '&layout=eq.ring&select=*&order=title.asc', { headers: _authHeaders(), signal: ctl ? ctl.signal : undefined });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       var rows = await r.json();
-      _hexagons = Array.isArray(rows) ? rows : [];
+      _hexagons = global.panelsOverlayPending ? global.panelsOverlayPending(rows, 'ring') : (Array.isArray(rows) ? rows : []);   // + not-yet-synced offline changes
       _saveSnap();
     } catch (e) {
       if (!_loadSnap()) _hexagons = [];
-      _stale = true;   // read-only: saving needs the network
+      if (global.panelsOverlayPending) _hexagons = global.panelsOverlayPending(_hexagons, 'ring');
+      _stale = true;   // came from the offline copy (edits are queued and sync later)
     } finally { if (to) clearTimeout(to); }
     _loadedFor = uid;
     return _hexagons;
@@ -127,22 +129,50 @@
 
   function _err(r, body) { return { ok: false, status: r.status, msg: (body || '').slice(0, 150) }; }
 
-  // h = { panel_id?, title, title_en?, icon?, buttons[], config{} } -> { ok, row } | { ok:false, status, msg }
+  // same title already used by a hexagon or panel of this user (server enforces it too; offline pre-check)
+  function _dupTitle(title, selfId) {
+    var hit = function (x) { return x && x.title === title && x.panel_id !== selfId; };
+    return _hexagons.some(hit) || (global._panels || []).some(hit);
+  }
+  function _hexagonSaveQueued(h) {
+    if (_dupTitle(h.title, h.panel_id)) return { ok: false, status: 409, msg: 'duplicate' };
+    var self = null;
+    for (var k = 0; k < _hexagons.length; k++) if (_hexagons[k].panel_id === h.panel_id) { self = _hexagons[k]; break; }
+    var row = global.panelQueueSave('ring', { panel_id: h.panel_id, title: h.title, title_en: h.title_en, icon: h.icon, buttons: h.buttons, config: h.config || {} }, !!(self && self.owner));
+    _upsertLocal(self ? Object.assign({}, self, row) : row);   // keeps the server-side fields (owner...) of an existing row
+    return { ok: true, row: row, queued: true };
+  }
+  function _hexagonDeleteQueued(id) {
+    var self = null;
+    for (var k = 0; k < _hexagons.length; k++) if (_hexagons[k].panel_id === id) { self = _hexagons[k]; break; }
+    global.panelQueueDelete(id, self && self.title);
+    var st = _getState();
+    if (st.id === id) _setState({ on: false, id: null });
+    _hexagons = _hexagons.filter(function (x) { return x.panel_id !== id; });
+    _saveSnap();
+    return { ok: true, queued: true };
+  }
+
+  // h = { panel_id?, title, title_en?, icon?, buttons[], config{} } -> { ok, row, queued? } | { ok:false, status, msg }
+  // Offline (or no answer from the server): the save goes into the pending queue (runtime.js, kind 'panel').
   async function hexagonSave(h) {
-    if (!navigator.onLine) return { ok: false, status: 0, msg: 'ოფლაინ — შენახვას ქსელი სჭირდება' };
+    if (!navigator.onLine) return _hexagonSaveQueued(h);
+    var body = {
+      title: h.title, title_en: h.title_en || null, icon: h.icon || null,
+      buttons: h.buttons, config: h.config || {}, updated_at: new Date().toISOString()
+    };
+    var url = SUPA_URL + '/rest/v1/panels', method = 'POST';
+    if (h.panel_id) { method = 'PATCH'; url += '?panel_id=eq.' + encodeURIComponent(h.panel_id); }
+    else { body.map_id = _MAP_ID; body.layout = 'ring'; }   // owner comes from the column default auth.uid()
+    var r;
     try {
-      var body = {
-        title: h.title, title_en: h.title_en || null, icon: h.icon || null,
-        buttons: h.buttons, config: h.config || {}, updated_at: new Date().toISOString()
-      };
-      var url = SUPA_URL + '/rest/v1/panels', method = 'POST';
-      if (h.panel_id) { method = 'PATCH'; url += '?panel_id=eq.' + encodeURIComponent(h.panel_id); }
-      else { body.map_id = _MAP_ID; body.layout = 'ring'; }   // owner comes from the column default auth.uid()
-      var r = await fetch(url, {
+      r = await fetch(url, {
         method: method,
         headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHeaders()),
         body: JSON.stringify(body)
       });
+    } catch (e) { return _hexagonSaveQueued(h); }
+    try {
       var txt = await r.text().catch(function () { return ''; });
       if (!r.ok) return _err(r, txt);
       var rows = []; try { rows = JSON.parse(txt); } catch (e) {}
@@ -155,10 +185,13 @@
   }
 
   async function hexagonDelete(id) {
-    if (!navigator.onLine) return { ok: false, status: 0, msg: 'ოფლაინ — წაშლას ქსელი სჭირდება' };
+    if (!navigator.onLine) return _hexagonDeleteQueued(id);
+    var r;
     try {
-      var r = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(id) + '&layout=eq.ring',
+      r = await fetch(SUPA_URL + '/rest/v1/panels?panel_id=eq.' + encodeURIComponent(id) + '&layout=eq.ring',
         { method: 'DELETE', headers: _authHeaders() });
+    } catch (e) { return _hexagonDeleteQueued(id); }
+    try {
       if (!r.ok) return _err(r, await r.text().catch(function () { return ''; }));
       var st = _getState();
       if (st.id === id) _setState({ on: false, id: null });
@@ -857,7 +890,7 @@
         return;
       }
       _setState({ on: true, id: sres.row.panel_id });   // a saved hexagon becomes the active one
-      _note('✓ ჰექსაგონი შენახულია');
+      _note(sres.queued ? '✓ შენახულია ოფლაინ — ინტერნეტით დასინქრონდება' : '✓ ჰექსაგონი შენახულია');
       closeHsPopup();
       _refresh(false);
     }
@@ -881,7 +914,7 @@
     args = args || [];
     if (!_uid()) { _tmL('ter', '✗ ჰექსაგონისთვის საჭიროა შესვლა — /ლოგინი'); return; }
     await hexagonsLoad();
-    if (_stale) _tmL('tdm', '⚠ ქეშიდან (ოფლაინ) — ჩართვა შეიძლება, ცვლილებას ქსელი სჭირდება');
+    if (_stale) _tmL('tdm', '⚠ ქეშიდან (ოფლაინ) — ცვლილებები რიგში დადგება და ინტერნეტით დასინქრონდება');
     var sub = (args[0] || '').trim();
     var st = _getState();
 
@@ -896,7 +929,6 @@
       return;
     }
     if (sub === 'ახალი') {
-      if (_stale || !navigator.onLine) { _tmL('ter', '✗ ოფლაინ — ახალი ჰექსაგონი ქსელს საჭიროებს'); return; }
       closeTerm(); hexagonEdit(null, args.slice(1).join(' ').trim()); return;
     }
     if (sub === 'გამორთვა') {
@@ -932,7 +964,6 @@
       return;
     }
     if (isEdit) {
-      if (_stale || !navigator.onLine) { _tmL('ter', '✗ ოფლაინ — რედაქტირებას ქსელი სჭირდება'); return; }
       closeTerm(); hexagonEdit(h); return;
     }
     // activate: on + remembered as the last called, ring shown open
