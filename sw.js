@@ -12,7 +12,7 @@ const CHECK_INTERVAL = 5 * 60 * 1000; // 5 წუთი
 // Paths relative to this file's own scope (mdeloviewer root) — confirmed
 // correct. Precaches the skins (objects.png 164KB, tiles.png 224KB) plus
 // the rest of the app shell so the site is visually usable offline.
-const CACHE_NAME = 'mdelo-shell-v13'; // bumped: offline queue — rejected list, panel/hud kinds (runtime.js) — drops v12
+const CACHE_NAME = 'mdelo-shell-v14'; // bumped: offline panel/hexagon edits (runtime.js, hexagon.js, terminal.js) — drops v13
 const PRECACHE_URLS = [
   './',
   './index.html',
