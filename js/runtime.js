@@ -3985,7 +3985,7 @@ function _mdeloSyncFills(list) {
 }
 
 function _applyAreaOverrides(rows) {
-  _areaOvRows = rows || [];
+  _areaOvRows = _areaOverlayPending(rows || []);   // + changes still waiting in the offline queue
   var merged = _mergedAreas(_areaOvRows);
   _mdeloRenderAreas(merged);
   _mdeloSyncFills(merged);
@@ -4052,67 +4052,56 @@ window.loadAreaOverrides = loadAreaOverrides;
 // ids (a single bulk upsert = all-or-nothing), which is how a same-named group of
 // rectangles is edited or deleted together. On success the local rows, the offline
 // snapshot and the DOM are updated at once — no reload needed.
-window.areaOverrideSaveMany = async function (areaIds, fields) {
+function _areaLocalApply(items) {
+  items.forEach(function (it) {
+    var row = _areaOvRows.find(function (x) { return x.area_id === it.id; });
+    if (!row) { row = { map_id: _MAP_ID, area_id: it.id }; _areaOvRows.push(row); }
+    Object.assign(row, it.fields);
+  });
+  _syncSnapSave('areas', _areaOvRows);
+  _applyAreaOverrides(_areaOvRows);
+}
+function _areaSaveQueued(items) {
+  items.forEach(function (it) {
+    var cur = _pendingPayloadOf('area', it.id);
+    var merged = Object.assign({}, cur ? cur.fields : {}, it.fields);
+    window.pendingAdd('area', it.id, 'არე ' + (merged.label || it.id), { map_id: _MAP_ID, area_id: it.id, fields: merged });
+  });
+  _areaLocalApply(items);
+  _queuedNote();
+  return true;
+}
+// items = [{ id, fields }]; one bulk request = all-or-nothing online. Offline (or no answer from the
+// server) every item goes into the pending queue and the local copy/DOM is updated at once.
+async function _areaSaveItems(items) {
+  if (!navigator.onLine) return _areaSaveQueued(items);
+  var now = new Date().toISOString();
+  var rows = items.map(function (it) {
+    return Object.assign({ map_id: _MAP_ID, area_id: it.id, updated_at: now }, it.fields);
+  });
+  var r;
   try {
-    var now = new Date().toISOString();
-    var rows = areaIds.map(function (id) {
-      return Object.assign({ map_id: _MAP_ID, area_id: id, updated_at: now }, fields);
-    });
-    var r = await fetch(SUPA_URL + '/rest/v1/area_overrides', {
+    r = await fetch(SUPA_URL + '/rest/v1/area_overrides', {
       method: 'POST',
-      headers: Object.assign({
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates,return=minimal'
-      }, _authHeaders()),
+      headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
       body: JSON.stringify(rows)
     });
-    if (r.ok) {
-      areaIds.forEach(function (id) {
-        var row = _areaOvRows.find(function (x) { return x.area_id === id; });
-        if (!row) { row = { map_id: _MAP_ID, area_id: id }; _areaOvRows.push(row); }
-        Object.assign(row, fields);
-      });
-      _syncSnapSave('areas', _areaOvRows);
-      _applyAreaOverrides(_areaOvRows);
-      return true;
-    }
+  } catch (e) { return _areaSaveQueued(items); }
+  try {
+    if (r.ok) { _areaLocalApply(items); return true; }
     var errBody = r.text ? await r.text().catch(function () { return ''; }) : '';
     return { ok: false, status: r.status, msg: errBody.slice(0, 150) };
   } catch (e) { return { ok: false, status: 0, msg: e.message }; }
+}
+window.areaOverrideSaveMany = function (areaIds, fields) {
+  return _areaSaveItems(areaIds.map(function (id) { return { id: id, fields: fields }; }));
 };
 window.areaOverrideSave = function (areaId, fields) { return window.areaOverrideSaveMany([areaId], fields); };
 
 // Same as SaveMany but every row has its own fields: items = [{ id, fields }]. One request, so a
 // brush-drawn area (many rectangles) is saved all-or-nothing. All rows MUST carry the same keys
 // (PostgREST bulk-insert requirement) — terminal.js builds them that way.
-window.areaOverrideSaveRows = async function (items) {
-  try {
-    var now = new Date().toISOString();
-    var rows = items.map(function (it) {
-      return Object.assign({ map_id: _MAP_ID, area_id: it.id, updated_at: now }, it.fields);
-    });
-    var r = await fetch(SUPA_URL + '/rest/v1/area_overrides', {
-      method: 'POST',
-      headers: Object.assign({
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates,return=minimal'
-      }, _authHeaders()),
-      body: JSON.stringify(rows)
-    });
-    if (r.ok) {
-      items.forEach(function (it) {
-        var row = _areaOvRows.find(function (x) { return x.area_id === it.id; });
-        if (!row) { row = { map_id: _MAP_ID, area_id: it.id }; _areaOvRows.push(row); }
-        Object.assign(row, it.fields);
-      });
-      _syncSnapSave('areas', _areaOvRows);
-      _applyAreaOverrides(_areaOvRows);
-      return true;
-    }
-    var errBody = r.text ? await r.text().catch(function () { return ''; }) : '';
-    return { ok: false, status: r.status, msg: errBody.slice(0, 150) };
-  } catch (e) { return { ok: false, status: 0, msg: e.message }; }
-};
+window.areaOverrideSaveRows = function (items) { return _areaSaveItems(items); };
 
 // Soft-deleted areas, for /არე აღდგენა: [{ id, label, en, x1, y1, x2, y2, baked }] ordered by id.
 // A deleted baked area keeps its baked values plus any text/geometry overrides made before the
@@ -4153,14 +4142,18 @@ async function loadObjectOverrides() {
       SUPA_URL + '/rest/v1/object_overrides?map_id=eq.' + encodeURIComponent(_MAP_ID),
       { headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY } }
     );
-    if (!r.ok) { _syncSnapRestore('objects', function (rows) { _objOvRows = rows; _mdeloRenderObjects(_objOvRows); }); return; }
+    if (!r.ok) { _syncSnapRestore('objects', _objApply); return; }
     var rows = await r.json();
-    _objOvRows = rows;
-    _mdeloRenderObjects(_objOvRows);
-    _syncSnapSave('objects', rows);
+    _objApply(rows);
+    _syncSnapSave('objects', _objOvRows);
   } catch (e) {
-    _syncSnapRestore('objects', function (rows) { _objOvRows = rows; _mdeloRenderObjects(_objOvRows); });
+    _syncSnapRestore('objects', _objApply);
   }
+}
+// rows from the server (or the offline copy) + changes still waiting in the queue, then draw
+function _objApply(rows) {
+  _objOvRows = _objOverlayPending(rows || []);
+  _mdeloRenderObjects(_objOvRows);
 }
 window.loadObjectOverrides = loadObjectOverrides;
 
@@ -4175,23 +4168,47 @@ function _objRtApply(payload) {
     window._consoleObjs.delete(row.object_id);
   } else if (i >= 0) _objOvRows[i] = row;
   else _objOvRows.push(row);
+  _objOvRows = _objOverlayPending(_objOvRows);   // a queued local change wins over an older server echo
   _syncSnapSave('objects', _objOvRows);
   _mdeloRenderObjects(_objOvRows);
 }
 window._objRtApply = _objRtApply;
 
 // Insert/upsert one console object — called from terminal.js (/ობიექტი დადება).
+function _objSaveQueued(objectId, fields) {
+  var cur = _pendingPayloadOf('object', objectId);
+  var merged = Object.assign({}, cur && cur.op === 'save' ? cur.fields : {}, fields);   // a queued delete is replaced by the new save
+  window.pendingAdd('object', objectId, 'ობიექტი ' + (merged.title || objectId), { op: 'save', map_id: _MAP_ID, object_id: objectId, fields: merged });
+  var row = Object.assign({ map_id: _MAP_ID, object_id: objectId, updated_at: new Date().toISOString() }, fields);
+  var i = _objOvRows.findIndex(function (x) { return x.object_id === objectId; });
+  if (i >= 0) Object.assign(_objOvRows[i], row); else _objOvRows.push(row);
+  _syncSnapSave('objects', _objOvRows);
+  _mdeloRenderObjects(_objOvRows);
+  _queuedNote();
+  return true;
+}
+function _objDeleteQueued(objectId) {
+  window.pendingAdd('object', objectId, 'ობიექტის წაშლა', { op: 'delete', map_id: _MAP_ID, object_id: objectId });
+  var i = _objOvRows.findIndex(function (x) { return x.object_id === objectId; });
+  if (i >= 0) _objOvRows.splice(i, 1);
+  window._consoleObjs.delete(objectId);
+  _syncSnapSave('objects', _objOvRows);
+  _mdeloRenderObjects(_objOvRows);
+  _queuedNote();
+  return true;
+}
 window.objectOverrideSave = async function (objectId, fields) {
+  if (!navigator.onLine) return _objSaveQueued(objectId, fields);
+  var row = Object.assign({ map_id: _MAP_ID, object_id: objectId, updated_at: new Date().toISOString() }, fields);
+  var r;
   try {
-    var row = Object.assign({ map_id: _MAP_ID, object_id: objectId, updated_at: new Date().toISOString() }, fields);
-    var r = await fetch(SUPA_URL + '/rest/v1/object_overrides', {
+    r = await fetch(SUPA_URL + '/rest/v1/object_overrides', {
       method: 'POST',
-      headers: Object.assign({
-        'Content-Type': 'application/json',
-        'Prefer': 'resolution=merge-duplicates,return=minimal'
-      }, _authHeaders()),
+      headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
       body: JSON.stringify([row])
     });
+  } catch (e) { return _objSaveQueued(objectId, fields); }
+  try {
     if (r.ok) {
       var i = _objOvRows.findIndex(function (x) { return x.object_id === objectId; });
       if (i >= 0) Object.assign(_objOvRows[i], row); else _objOvRows.push(row);
@@ -4204,13 +4221,17 @@ window.objectOverrideSave = async function (objectId, fields) {
   } catch (e) { return { ok: false, status: 0, msg: e.message }; }
 };
 
-// Hard delete — called from terminal.js (/ობიექტი წაშ).
+// Hard delete — called from terminal.js (/ობიექტი წაშ). Offline: queued as a DELETE.
 window.objectOverrideDelete = async function (objectId) {
+  if (!navigator.onLine) return _objDeleteQueued(objectId);
+  var r;
   try {
-    var r = await fetch(
+    r = await fetch(
       SUPA_URL + '/rest/v1/object_overrides?map_id=eq.' + encodeURIComponent(_MAP_ID) + '&object_id=eq.' + encodeURIComponent(objectId),
       { method: 'DELETE', headers: Object.assign({ 'Prefer': 'return=minimal' }, _authHeaders()) }
     );
+  } catch (e) { return _objDeleteQueued(objectId); }
+  try {
     if (r.ok) {
       var i = _objOvRows.findIndex(function (x) { return x.object_id === objectId; });
       if (i >= 0) _objOvRows.splice(i, 1);
@@ -4430,6 +4451,8 @@ async function _pendingFlushOne(entry) {
   if (entry.kind === 'menuItem') return await window.menuOverrideSave(entry.payload.nodeId, entry.payload.fields);
   if (entry.kind === 'legend') return await window.legendOverrideSave(entry.payload.textKa, entry.payload.textEn);
   if (entry.kind === 'todo') return await _gmSaveTodoState(entry.payload.todoId, entry.payload.checked, entry.payload.value);
+  if (entry.kind === 'area') return await _areaFlushOne(entry.payload);       // area_overrides (one merged row per area_id)
+  if (entry.kind === 'object') return await _objectFlushOne(entry.payload);   // object_overrides (save or delete)
   if (entry.kind === 'panel') return await _panelFlushOne(entry.payload);   // table `panels`: list panels AND hexagon rings
   if (entry.kind === 'hud') {   // shared HUD row (hud.js exposes the upsert); until it does, treat as transient
     if (typeof window.hudUpsertShared !== 'function') return { ok: false, status: 0, msg: 'hud.js ვერ მოიძებნა' };
@@ -4521,6 +4544,72 @@ window.panelsOverlayPending = function (rows, layout) {
   return out;
 };
 
+// ── area_overrides / object_overrides in the offline queue ──
+// Writes are PARTIAL upserts (only the given columns), so a queued entry per area_id/object_id keeps the
+// merged union of all fields written offline (a later write must not drop an earlier one). One row per
+// request at flush time, so differing key sets never meet in one bulk insert.
+function _queuedNote() {   // terminal feedback: the command printed "✓ saved", but the change is only queued
+  setTimeout(function () {
+    try { if (typeof _tmL === 'function') _tmL('tdm', '📴 ოფლაინ — ცვლილება რიგშია, ინტერნეტით დასინქრონდება'); } catch (e) {}
+  }, 0);
+}
+function _pendingPayloadOf(kind, key) {
+  var pk = _pendingKeyFor(kind, key);
+  var cur = _pendingGet().find(function (e) { return e.pk === pk; });
+  return cur && cur.payload ? cur.payload : null;
+}
+async function _postRow(table, row) {
+  try {
+    var r = await fetch(SUPA_URL + '/rest/v1/' + table, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
+      body: JSON.stringify([row])
+    });
+    if (r.ok) return true;
+    return { ok: false, status: r.status, msg: (await r.text().catch(function () { return ''; })).slice(0, 150) };
+  } catch (e) { return { ok: false, status: 0, msg: e.message }; }
+}
+async function _areaFlushOne(pl) {
+  return _postRow('area_overrides', Object.assign({ map_id: pl.map_id, area_id: pl.area_id, updated_at: new Date().toISOString() }, pl.fields));
+}
+async function _objectFlushOne(pl) {
+  if (pl.op === 'delete') {   // a row that is already gone is fine (DELETE answers 204 either way)
+    try {
+      var d = await fetch(SUPA_URL + '/rest/v1/object_overrides?map_id=eq.' + encodeURIComponent(pl.map_id) + '&object_id=eq.' + encodeURIComponent(pl.object_id),
+        { method: 'DELETE', headers: Object.assign({ 'Prefer': 'return=minimal' }, _authHeaders()) });
+      if (d.ok) return true;
+      return { ok: false, status: d.status, msg: (await d.text().catch(function () { return ''; })).slice(0, 150) };
+    } catch (e) { return { ok: false, status: 0, msg: e.message }; }
+  }
+  return _postRow('object_overrides', Object.assign({ map_id: pl.map_id, object_id: pl.object_id, updated_at: new Date().toISOString() }, pl.fields));
+}
+// server rows + still-queued local changes (never throws)
+function _areaOverlayPending(rows) {
+  var out = Array.isArray(rows) ? rows.slice() : [];
+  var q = []; try { q = window.pendingList(); } catch (e) {}
+  q.forEach(function (e) {
+    var pl = e.payload;
+    if (e.kind !== 'area' || !pl || pl.map_id !== _MAP_ID) return;
+    var i = out.findIndex(function (x) { return x.area_id === pl.area_id; });
+    var merged = Object.assign({}, i >= 0 ? out[i] : { map_id: _MAP_ID, area_id: pl.area_id }, pl.fields);
+    if (i >= 0) out[i] = merged; else out.push(merged);
+  });
+  return out;
+}
+function _objOverlayPending(rows) {
+  var out = Array.isArray(rows) ? rows.slice() : [];
+  var q = []; try { q = window.pendingList(); } catch (e) {}
+  q.forEach(function (e) {
+    var pl = e.payload;
+    if (e.kind !== 'object' || !pl || pl.map_id !== _MAP_ID) return;
+    if (pl.op === 'delete') { out = out.filter(function (x) { return x.object_id !== pl.object_id; }); return; }
+    var i = out.findIndex(function (x) { return x.object_id === pl.object_id; });
+    var merged = Object.assign({}, i >= 0 ? out[i] : { map_id: _MAP_ID, object_id: pl.object_id }, pl.fields);
+    if (i >= 0) out[i] = merged; else out.push(merged);
+  });
+  return out;
+}
+
 // ── rejected entries ──
 // A failure is PERMANENT when the server understood the request and said no (400/403/404/409/422:
 // RLS, bad data, constraint). Those must not block the whole queue forever, so the entry moves to a
@@ -4540,7 +4629,7 @@ window.pendingRejectedClear = function () {
 };
 // after a flush that changed the server: re-read what the server now says (never throws)
 function _pendingRefreshAfterFlush() {
-  ['hexagonsLoad', 'panelsLoad', 'hudLoadShared'].forEach(function (fn) {
+  ['hexagonsLoad', 'panelsLoad', 'hudLoadShared', 'loadAreaOverrides', 'loadObjectOverrides'].forEach(function (fn) {
     try { if (typeof window[fn] === 'function') { var r = window[fn](); if (r && r.catch) r.catch(function () {}); } } catch (e) {}
   });
 }

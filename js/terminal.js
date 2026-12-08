@@ -1921,7 +1921,6 @@ function _tmAreaFill(fp) {
   }
   var clash = _tmAreaFillClash(target, f.name);
   if (clash.length) { _tmL('ter', '✗ "' + f.name + '"-ის ახალი ნაწილი გადაფარავს ფილიან არეს: ' + clash.join(', ') + ' — ორი ფილიანი არე ვერ გადაფარავს ერთმანეთს'); return; }
-  if (!navigator.onLine) { _tmL('ter', '✗ ოფლაინ — შევსებას ქსელი სჭირდება'); return; }
   var now = new Date();
   _tmL('tdm', '↑ ' + f.name + ' — ' + fp.tile + ', ' + days + ' დღე — ვინახავ...');
   window.areaOverrideSaveMany(target.map(function (h) { return h.id; }),
@@ -1950,7 +1949,6 @@ function _tmAreaDelete(argsArr) {
     _tmL('tdm', 'დასადასტურებლად: /არე წაშ ' + nameArgs.join(' ') + ' დიახ');
     return;
   }
-  if (!navigator.onLine) { _tmL('ter', '✗ ოფლაინ — წაშლას ქსელი სჭირდება'); return; }
   _tmL('tdm', '↑ წაშლა: ' + desc + ' — ვინახავ...');
   window.areaOverrideSaveMany(f.hits.map(function (h) { return h.id; }), delFields).then(function (res) {
     if (res === true) _tmL('tok', 'არეალი "' + f.name + '" — წაშლილია ✓ (აღდგენა: deleted=false Supabase-ში)');
@@ -1986,7 +1984,6 @@ function _tmAreaRestore(argsArr) {
     g = groups[k - 1];
   }
   if (!g) { _tmL('ter', '✗ წაშლილებში ვერ მოიძებნა: "' + text + '" (სია: /არე აღდგენა)'); return; }
-  if (!navigator.onLine) { _tmL('ter', '✗ ოფლაინ — აღდგენას ქსელი სჭირდება'); return; }
   var desc = '"' + (g.label || '(უსახელო)') + '" — ' + g.hits.length + ' ნაწილი';
   _tmL('tdm', '↑ აღდგენა: ' + desc + ' — ვინახავ...');
   window.areaOverrideSaveMany(g.hits.map(function (h) { return h.id; }), { deleted: false }).then(function (res) {
@@ -2051,7 +2048,6 @@ async function _tmSaveArea(text) {
   }
 
   if (typeof window.areaOverrideSaveMany !== 'function' || (items && typeof window.areaOverrideSaveRows !== 'function')) { _tmL('ter', '✗ areaOverrideSaveMany/SaveRows ვერ მოიძებნა (runtime.js?)'); return; }
-  if (!navigator.onLine) { _tmL('ter', '✗ ოფლაინ — შენახვას ქსელი სჭირდება (ტექსტი რედაქტორშია)'); return; }
   _tmL('tdm', '↑ ' + (label || c.ka.label) + ' — ვინახავ...');
   var res;
   try { res = items ? await window.areaOverrideSaveRows(items) : await window.areaOverrideSaveMany(ids, fields); }
