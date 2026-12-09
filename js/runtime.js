@@ -3286,19 +3286,35 @@ var _gmTwinMap = new Map();    // shared leaf id -> twin leaf node (same positio
 var _gmTwinStat = new Map();   // claimed shared id -> 'ok' | 'orphan' (twin gone) | 'drift' (twin shape changed)
 var _gmTwinDirty = true;       // rebuilt lazily on next read
 
+function _todoSnapKey() { return 'mdelo_todo_snap_' + _MAP_ID; }
+// ticks + slider values + claims. Online: server rows (saved as a copy). Offline: the last saved copy.
+// Either way, ticks/sliders still waiting in the pending queue are laid on top (kind 'todo').
 async function loadTodoState() {
+  var rows = null;
   try {
     var r = await fetch(
       SUPA_URL + '/rest/v1/menu_todo_state?map_id=eq.' + encodeURIComponent(_MAP_ID),
       { headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY } }
     );
-    if (!r.ok) return;
-    var rows = await r.json();
-    _gmClaimState.clear();
-    rows.forEach(function(row) {
-      _gmTodoState.set(row.todo_id, !!row.checked);
-      if (row.value != null) _gmValueState.set(row.todo_id, row.value);
-      if (row.claimed_by) _gmClaimState.set(row.todo_id, { by: row.claimed_by, name: row.claimed_by_name || '', at: row.claimed_at || null, linked: row.linked_id || null });
+    if (r.ok) {
+      rows = await r.json();
+      try { localStorage.setItem(_todoSnapKey(), JSON.stringify(rows)); } catch (e) {}
+    }
+  } catch (e) { /* offline */ }
+  if (!rows) { try { rows = JSON.parse(localStorage.getItem(_todoSnapKey()) || 'null'); } catch (e) { rows = null; } }
+  try {
+    if (Array.isArray(rows)) {
+      _gmClaimState.clear();
+      rows.forEach(function(row) {
+        _gmTodoState.set(row.todo_id, !!row.checked);
+        if (row.value != null) _gmValueState.set(row.todo_id, row.value);
+        if (row.claimed_by) _gmClaimState.set(row.todo_id, { by: row.claimed_by, name: row.claimed_by_name || '', at: row.claimed_at || null, linked: row.linked_id || null });
+      });
+    }
+    _pendingPayloads('todo').forEach(function (pl) {   // payload { todoId, checked, value? }
+      if (!pl.todoId) return;
+      _gmTodoState.set(pl.todoId, !!pl.checked);
+      if (pl.value != null) _gmValueState.set(pl.todoId, pl.value);
     });
     _gmTwinDirty = true;
   } catch (e) {}
@@ -3747,22 +3763,62 @@ window.menuTodoLeafIds  = function (n) { return _gmTodoLeaves(n).map(function (l
   document.head.appendChild(st);
 })();
 
+// ── queued (not yet synced) changes must be visible right after a reload ──
+// A page load shows server rows (online) or the last saved copy (offline). Changes made offline sit in the
+// pending queue until they sync, so every loader lays them on top, the same way the server would after sync.
+function _pendingPayloads(kind) {
+  var q = []; try { q = window.pendingList(); } catch (e) {}
+  return q.filter(function (e) { return e.kind === kind && e.payload; }).map(function (e) { return e.payload; });
+}
+function _upsertBy(out, keyField, keyVal, base, extra) {
+  var i = out.findIndex(function (r) { return r[keyField] === keyVal; });
+  var merged = Object.assign({}, i >= 0 ? out[i] : base, extra);
+  if (i >= 0) out[i] = merged; else out.push(merged);
+}
+function _menuOverlayPending(rows) {   // payload { nodeId, fields } -> menu_overrides row
+  var out = Array.isArray(rows) ? rows.slice() : [];
+  _pendingPayloads('menuItem').forEach(function (pl) {
+    if (pl.nodeId) _upsertBy(out, 'node_id', pl.nodeId, { map_id: _MAP_ID, node_id: pl.nodeId }, pl.fields || {});
+  });
+  return out;
+}
+function _dlgOverlayPending(rows) {    // payload { title, nodes, dsl, titleEn } -> dialogue_overrides row
+  var out = Array.isArray(rows) ? rows.slice() : [];
+  _pendingPayloads('dlg').forEach(function (pl) {
+    if (pl.title) _upsertBy(out, 'obj_title', pl.title, { map_id: _MAP_ID, obj_title: pl.title },
+      { nodes_json: pl.nodes, dsl: pl.dsl, title_en: pl.titleEn });
+  });
+  return out;
+}
+function _legendOverlayPending(rows) { // payload { textKa, textEn } -> the single legend row
+  var p = _pendingPayloads('legend');
+  if (!p.length) return rows;
+  var last = p[p.length - 1];
+  return [Object.assign({}, (rows && rows[0]) || { map_id: _MAP_ID }, { text: last.textKa, text_en: last.textEn })];
+}
+// restore the saved copy and lay the queue on top; with no saved copy yet the queue alone is applied
+function _syncRestoreOverlay(part, applyFn, overlayFn) {
+  var done = false;
+  _syncSnapRestore(part, function (rows) { done = true; applyFn(overlayFn(rows)); });
+  if (!done) applyFn(overlayFn([]));
+}
+
 async function loadDialogueOverrides() {
   try {
     var r = await fetch(
       SUPA_URL + '/rest/v1/dialogue_overrides?map_id=eq.' + encodeURIComponent(_MAP_ID),
       { headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY } }
     );
-    if (!r.ok) { _syncSnapRestore('dialogue', function (rows) { rows.forEach(_applyDlgOverride); }); return; }
+    if (!r.ok) { _syncRestoreOverlay('dialogue', function (rows) { rows.forEach(_applyDlgOverride); }, _dlgOverlayPending); return; }
     var rows = await r.json();
-    rows.forEach(_applyDlgOverride);
+    _dlgOverlayPending(rows).forEach(_applyDlgOverride);
     _syncSnapSave('dialogue', rows);
   } catch (e) {
     // No network at all (offline page load) — fall back to whatever the
     // last successful online load left cached, so a reload while offline
     // doesn't silently revert every object to its stale export-time
     // dialogue.
-    _syncSnapRestore('dialogue', function (rows) { rows.forEach(_applyDlgOverride); });
+    _syncRestoreOverlay('dialogue', function (rows) { rows.forEach(_applyDlgOverride); }, _dlgOverlayPending);
   }
 }
 
@@ -3904,12 +3960,12 @@ async function loadMenuOverrides() {
       SUPA_URL + '/rest/v1/menu_overrides?map_id=eq.' + encodeURIComponent(_MAP_ID),
       { headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY } }
     );
-    if (!r.ok) { _syncSnapRestore('menu', _applyMenuOverrides); return; }
+    if (!r.ok) { _syncRestoreOverlay('menu', _applyMenuOverrides, _menuOverlayPending); return; }
     var rows = await r.json();
-    _applyMenuOverrides(rows);
+    _applyMenuOverrides(_menuOverlayPending(rows));
     _syncSnapSave('menu', rows);
   } catch (e) {
-    _syncSnapRestore('menu', _applyMenuOverrides);
+    _syncRestoreOverlay('menu', _applyMenuOverrides, _menuOverlayPending);
   }
 }
 
@@ -4382,12 +4438,12 @@ async function loadLegendOverride() {
       SUPA_URL + '/rest/v1/legend_overrides?map_id=eq.' + encodeURIComponent(_MAP_ID),
       { headers: { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY } }
     );
-    if (!r.ok) { _syncSnapRestore('legend', _applyLegendOverrideRows); return; }
+    if (!r.ok) { _syncRestoreOverlay('legend', _applyLegendOverrideRows, _legendOverlayPending); return; }
     var rows = await r.json();
-    _applyLegendOverrideRows(rows);
+    _applyLegendOverrideRows(_legendOverlayPending(rows));
     _syncSnapSave('legend', rows);
   } catch (e) {
-    _syncSnapRestore('legend', _applyLegendOverrideRows);
+    _syncRestoreOverlay('legend', _applyLegendOverrideRows, _legendOverlayPending);
   }
 }
 
