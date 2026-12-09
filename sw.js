@@ -12,7 +12,8 @@ const CHECK_INTERVAL = 5 * 60 * 1000; // 5 წუთი
 // Paths relative to this file's own scope (mdeloviewer root) — confirmed
 // correct. Precaches the skins (objects.png 164KB, tiles.png 224KB) plus
 // the rest of the app shell so the site is visually usable offline.
-const CACHE_NAME = 'mdelo-shell-v15'; // bumped: offline area/object writes (runtime.js, terminal.js) — drops v14
+const CACHE_NAME = 'mdelo-shell-v17'; // bumped: offline scene editing (interior-scenes.js, runtime.js) — drops v16
+const MEDIA_CACHE = 'mdelo-media-v1';   // scene background images, filled by interior-scenes.js; NOT dropped on version bumps
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -46,7 +47,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== CACHE_NAME && k !== MEDIA_CACHE).map(k => caches.delete(k))))
       .then(() => clients.claim())
   );
 });
@@ -59,7 +60,18 @@ self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin) {
+    // Cross-origin IMAGES (scene backgrounds): serve the copy stored by interior-scenes.js when there is
+    // one, otherwise go to the network untouched. Everything else cross-origin stays completely live.
+    if (req.destination === 'image') {
+      e.respondWith(
+        caches.open(MEDIA_CACHE)
+          .then(c => c.match(req.url, { ignoreVary: true }))
+          .then(hit => hit || fetch(req))
+      );
+    }
+    return;
+  }
 
   e.respondWith(
     caches.match(req).then(cached => {
