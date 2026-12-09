@@ -1324,7 +1324,16 @@ function _gmEnsureSyncStatusEl() {
   if (el) return el;
   el = document.createElement('div');
   el.id = 'gmSyncStatus';
-  el.style.cssText = 'display:none;align-items:center;gap:8px;padding:9px 14px;margin:8px 12px 4px;font-size:13px;border-radius:10px;cursor:pointer;transition:opacity .15s;';
+  // small pill pinned to the bottom-left of the screen: position:fixed takes NO room in the menu, so the
+  // breadcrumb stays on the same line as ‹ ✕ (a flow element above it used to push the names down)
+  el.style.cssText = 'display:none;position:fixed;left:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:41;' +
+    'align-items:center;gap:6px;padding:5px 11px;font-size:12px;line-height:1.2;border-radius:14px;cursor:pointer;' +
+    'max-width:calc(100vw - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:opacity .15s;';
+  if (!document.getElementById('gmSyncStatusCss')) {
+    var st = document.createElement('style'); st.id = 'gmSyncStatusCss';
+    st.textContent = '#gameMenu.ov-open #gmSyncStatus{display:none !important;}';   // hidden while a full-screen panel is open
+    document.head.appendChild(st);
+  }
   var bc = document.getElementById('gmBreadcrumb');
   var panel = document.getElementById('gmPanel');
   if (bc && bc.parentNode) bc.parentNode.insertBefore(el, bc);
@@ -1360,19 +1369,19 @@ function _gmUpdateSyncStatus() {
   if (!n && !offline && !nRej) { el.style.display = 'none'; return; }
   el.style.display = 'flex';
   if (!n && !offline && nRej) {
-    el.style.background = 'rgba(248,113,113,0.15)'; el.style.color = '#f87171'; el.style.cursor = 'pointer';
-    el.textContent = '⚠ ' + nRej + ' ცვლილება სერვერმა უარყო (დააჭირე — ნახვა)';
+    el.style.background = 'rgba(110,30,30,0.92)'; el.style.color = '#f87171'; el.style.cursor = 'pointer';
+    el.textContent = '⚠ ' + nRej + ' უარყოფილი — დააჭირე';
     return;
   }
   if (offline && n) {
-    el.style.background = 'rgba(163,77,0,0.25)'; el.style.color = '#ffb066'; el.style.cursor = 'default';
-    el.textContent = '📴 ოფლაინ — ' + n + ' ცვლილება queue-ში';
+    el.style.background = 'rgba(110,60,10,0.92)'; el.style.color = '#ffb066'; el.style.cursor = 'default';
+    el.textContent = '📴 ოფლაინ · ' + n + ' რიგში';
   } else if (offline) {
-    el.style.background = 'rgba(255,255,255,0.06)'; el.style.color = '#aaa'; el.style.cursor = 'default';
-    el.textContent = '📴 ოფლაინ ხარ';
+    el.style.background = 'rgba(40,40,40,0.92)'; el.style.color = '#aaa'; el.style.cursor = 'default';
+    el.textContent = '📴 ოფლაინ';
   } else {
-    el.style.background = 'rgba(74,222,128,0.15)'; el.style.color = '#4ade80'; el.style.cursor = 'pointer';
-    el.textContent = '↑ დასინქრონება — ' + n + ' ცვლილება (დააჭირე)';
+    el.style.background = 'rgba(20,80,45,0.92)'; el.style.color = '#4ade80'; el.style.cursor = 'pointer';
+    el.textContent = '↑ ' + n + ' დასინქრონება — დააჭირე';
   }
 }
 window.addEventListener('offline', _gmUpdateSyncStatus);
