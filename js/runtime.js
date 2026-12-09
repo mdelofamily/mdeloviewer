@@ -1326,7 +1326,7 @@ function _gmEnsureSyncStatusEl() {
   el.id = 'gmSyncStatus';
   // small pill pinned to the bottom-left of the screen: position:fixed takes NO room in the menu, so the
   // breadcrumb stays on the same line as ‹ ✕ (a flow element above it used to push the names down)
-  el.style.cssText = 'display:none;position:fixed;left:12px;bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:41;' +
+  el.style.cssText = 'display:none;position:fixed;left:12px;bottom:calc(4px + env(safe-area-inset-bottom,0px));z-index:41;' +
     'align-items:center;gap:6px;padding:5px 11px;font-size:12px;line-height:1.2;border-radius:14px;cursor:pointer;' +
     'max-width:calc(100vw - 24px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:opacity .15s;';
   if (!document.getElementById('gmSyncStatusCss')) {
