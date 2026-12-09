@@ -4451,6 +4451,7 @@ async function _pendingFlushOne(entry) {
   if (entry.kind === 'menuItem') return await window.menuOverrideSave(entry.payload.nodeId, entry.payload.fields);
   if (entry.kind === 'legend') return await window.legendOverrideSave(entry.payload.textKa, entry.payload.textEn);
   if (entry.kind === 'todo') return await _gmSaveTodoState(entry.payload.todoId, entry.payload.checked, entry.payload.value);
+  if (entry.kind === 'scn') return await _scnFlushOne(entry.payload);        // interior scenes: inventory_nodes / interior_hotspots / interior_scenes
   if (entry.kind === 'area') return await _areaFlushOne(entry.payload);       // area_overrides (one merged row per area_id)
   if (entry.kind === 'object') return await _objectFlushOne(entry.payload);   // object_overrides (save or delete)
   if (entry.kind === 'panel') return await _panelFlushOne(entry.payload);   // table `panels`: list panels AND hexagon rings
@@ -4569,6 +4570,36 @@ async function _postRow(table, row) {
     return { ok: false, status: r.status, msg: (await r.text().catch(function () { return ''; })).slice(0, 150) };
   } catch (e) { return { ok: false, status: 0, msg: e.message }; }
 }
+// pl = { table, id, method:'POST'|'PATCH'|'DELETE', body? } (interior-scenes.js). POST = insert with the id made on the
+// phone (merge-duplicates: a replay can't duplicate); PATCH of a row that no longer exists = permanent 404.
+async function _scnFlushOne(pl) {
+  var base = SUPA_URL + '/rest/v1/' + pl.table;
+  try {
+    var r;
+    if (pl.method === 'DELETE') {
+      r = await fetch(base + '?id=eq.' + encodeURIComponent(pl.id), { method: 'DELETE', headers: Object.assign({ 'Prefer': 'return=minimal' }, _authHeaders()) });
+    } else if (pl.method === 'PATCH') {
+      r = await fetch(base + '?id=eq.' + encodeURIComponent(pl.id), {
+        method: 'PATCH',
+        headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHeaders()),
+        body: JSON.stringify(pl.body || {})
+      });
+      var t = await r.text().catch(function () { return ''; });
+      if (!r.ok) return { ok: false, status: r.status, msg: t.slice(0, 150) };
+      var arr = []; try { arr = JSON.parse(t); } catch (e) {}
+      if (!arr || !arr.length) return { ok: false, status: 404, msg: 'ჩანაწერი სერვერზე აღარ არსებობს' };
+      return true;
+    } else {
+      r = await fetch(base + '?on_conflict=id', {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'resolution=merge-duplicates,return=minimal' }, _authHeaders()),
+        body: JSON.stringify(Object.assign({ id: pl.id }, pl.body || {}))
+      });
+    }
+    if (r.ok) return true;
+    return { ok: false, status: r.status, msg: (await r.text().catch(function () { return ''; })).slice(0, 150) };
+  } catch (e) { return { ok: false, status: 0, msg: e.message }; }
+}
 async function _areaFlushOne(pl) {
   return _postRow('area_overrides', Object.assign({ map_id: pl.map_id, area_id: pl.area_id, updated_at: new Date().toISOString() }, pl.fields));
 }
@@ -4629,6 +4660,7 @@ window.pendingRejectedClear = function () {
 };
 // after a flush that changed the server: re-read what the server now says (never throws)
 function _pendingRefreshAfterFlush() {
+  try { if (typeof window.scenesPrefetch === 'function') { var sp = window.scenesPrefetch(true); if (sp && sp.catch) sp.catch(function () {}); } } catch (e) {}
   ['hexagonsLoad', 'panelsLoad', 'hudLoadShared', 'loadAreaOverrides', 'loadObjectOverrides'].forEach(function (fn) {
     try { if (typeof window[fn] === 'function') { var r = window[fn](); if (r && r.catch) r.catch(function () {}); } } catch (e) {}
   });

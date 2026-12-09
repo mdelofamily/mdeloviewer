@@ -565,19 +565,164 @@
   //    loadObjectOverrides in runtime.js) ──
   function _headers() { return { 'apikey': SUPA_KEY, 'Authorization': 'Bearer ' + SUPA_KEY }; }
 
-  async function _fetchSceneRow(filter) {
-    var r = await fetch(SUPA_URL + '/rest/v1/interior_scenes?' + filter, { headers: _headers() });
-    if (!r.ok) return null;
-    var rows = await r.json();
-    return rows[0] || null;
+  // ── offline copy (READ-ONLY): every scene seen online is saved (scene row + nodes + hotspots) in
+  //    localStorage, its background image in the Cache API (cache name must match sw.js). Opening a scene
+  //    without network uses that copy. Writes (create/edit/delete) still need the network. ──
+  var _MEDIA_CACHE = 'mdelo-media-v1';
+  function _scnIdxKey() { return 'mdelo_scn_idx_' + _MAP_ID; }
+  function _scnKey(id) { return 'mdelo_scn_' + id; }
+  function _scnIdx() { try { return JSON.parse(localStorage.getItem(_scnIdxKey()) || '{}'); } catch (e) { return {}; } }
+  function _scnLoad(id) { try { return JSON.parse(localStorage.getItem(_scnKey(id)) || 'null'); } catch (e) { return null; } }
+  function _scnSave(scene, nodeRows, hotRows) {
+    try {
+      localStorage.setItem(_scnKey(scene.id), JSON.stringify({ scene: scene, nodes: nodeRows, hots: hotRows, ts: Date.now() }));
+      var idx = _scnIdx(); idx[scene.id] = scene.title_ka;
+      localStorage.setItem(_scnIdxKey(), JSON.stringify(idx));
+    } catch (e) { /* storage full: the online path still works */ }
   }
+  // filter is one of the two forms used below: "id=eq.<id>" or "map_id=eq.<map>&title_ka=eq.<name>"
+  function _scnLocalRow(filter) {
+    var m = /(?:^|&)id=eq\.([^&]+)/.exec(filter);
+    if (m) { var s1 = _scnLoad(decodeURIComponent(m[1])); return (s1 && s1.scene) || null; }
+    m = /(?:^|&)title_ka=eq\.([^&]+)/.exec(filter);
+    if (m) {
+      var name = decodeURIComponent(m[1]), idx = _scnIdx();
+      for (var id in idx) if (idx[id] === name) { var s2 = _scnLoad(id); return (s2 && s2.scene) || null; }
+    }
+    return null;
+  }
+  // true when the image was newly stored. Tries a CORS fetch (cacheable); an opaque no-cors copy only
+  // when CORS itself fails; an HTTP error is never cached.
+  async function _cacheImage(url) {
+    if (!url || !global.caches) return false;
+    try {
+      var c = await caches.open(_MEDIA_CACHE);
+      if (await c.match(url, { ignoreVary: true })) return false;
+      var res = null;
+      try { res = await fetch(url, { mode: 'cors', credentials: 'omit' }); } catch (e) { res = null; }
+      if (res && !res.ok) return false;
+      if (!res) { try { res = await fetch(url, { mode: 'no-cors' }); } catch (e) { return false; } }
+      await c.put(url, res);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  async function _fetchSceneRow(filter) {
+    try {
+      var r = await fetch(SUPA_URL + '/rest/v1/interior_scenes?' + filter, { headers: _headers() });
+      if (r.ok) { var rows = await r.json(); return _scnOverlayScene(rows[0] || null); }
+    } catch (e) { /* offline: fall through to the saved copy */ }
+    return _scnOverlayScene(_scnLocalRow(filter));   // null when the scene was never opened online
+  }
+  // null = the request failed (so the caller can fall back to the saved copy); [] = really empty
   async function _fetchNodes(sceneId) {
-    var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes?scene_id=eq.' + encodeURIComponent(sceneId), { headers: _headers() });
-    return r.ok ? await r.json() : [];
+    try {
+      var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes?scene_id=eq.' + encodeURIComponent(sceneId), { headers: _headers() });
+      return r.ok ? await r.json() : null;
+    } catch (e) { return null; }
   }
   async function _fetchHotspots(sceneId) {
-    var r = await fetch(SUPA_URL + '/rest/v1/interior_hotspots?scene_id=eq.' + encodeURIComponent(sceneId), { headers: _headers() });
-    return r.ok ? await r.json() : [];
+    try {
+      var r = await fetch(SUPA_URL + '/rest/v1/interior_hotspots?scene_id=eq.' + encodeURIComponent(sceneId), { headers: _headers() });
+      return r.ok ? await r.json() : null;
+    } catch (e) { return null; }
+  }
+  // ── offline EDITING of scenes that already exist (nodes, hotspots, scene rename) ──
+  // Changes are queued in runtime.js's pending queue (kind 'scn'), applied to the open scene at once, and
+  // re-applied on top of the saved copy / server data whenever a scene is opened (_scnOverlay), so they
+  // survive a reload until they sync. New ids are made on the phone (uuid): this needs uuid ids, which is
+  // checked through the scene's own id (nodes/hotspots point at scenes AND nodes with one column, target_id).
+  function _isUuid(x) { return typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x); }
+  function _newId() {
+    try { if (global.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+  }
+  function _canQueue() { return typeof global.pendingAdd === 'function' && !!_scene && _isUuid(_scene.id); }
+  function _offlineNow() { return navigator.onLine === false; }
+  function _qNote() { setTimeout(function () { _say('tdm', '📴 ოფლაინ — ცვლილება რიგშია, ინტერნეტით დასინქრონდება'); }, 0); }
+  function _scnPending() { try { return global.pendingList().filter(function (e) { return e.kind === 'scn' && e.payload; }); } catch (e) { return []; } }
+  function _hasPending(table, id) { var pk = 'scn::' + table + ':' + id; return _scnPending().some(function (e) { return e.pk === pk; }); }
+  // method: 'POST' (create, body = full row) | 'PATCH' (body = changed columns) | 'DELETE'. One entry per row.
+  function _scnQueue(table, id, sceneId, method, body, label) {
+    var key = table + ':' + id, pk = 'scn::' + key;
+    var cur = null; _scnPending().forEach(function (e) { if (e.pk === pk) cur = e.payload; });
+    if (method === 'DELETE') {
+      if (cur && cur.method === 'POST') { global.pendingRemove(pk); return; }   // never reached the server: just forget it
+      global.pendingAdd('scn', key, label, { table: table, id: id, scene_id: sceneId, method: 'DELETE' });
+      return;
+    }
+    if (method === 'PATCH' && cur && (cur.method === 'POST' || cur.method === 'PATCH')) {   // merge, keep position in the queue
+      global.pendingAdd('scn', key, label, { table: table, id: id, scene_id: sceneId, method: cur.method, body: Object.assign({}, cur.body, body) });
+      return;
+    }
+    global.pendingAdd('scn', key, label, { table: table, id: id, scene_id: sceneId, method: method, body: body });
+  }
+  // server/saved rows + what is still waiting in the queue for this scene
+  function _scnOverlay(sceneId, nodeRows, hotRows) {
+    var lists = { inventory_nodes: nodeRows.slice(), interior_hotspots: hotRows.slice() };
+    _scnPending().forEach(function (e) {
+      var pl = e.payload, arr = lists[pl.table];
+      if (!arr || pl.scene_id !== sceneId) return;
+      var i = arr.findIndex(function (x) { return x.id === pl.id; });
+      if (pl.method === 'DELETE') { if (i >= 0) arr.splice(i, 1); return; }
+      var merged = Object.assign({}, i >= 0 ? arr[i] : { id: pl.id }, pl.body || {});
+      if (i >= 0) arr[i] = merged; else arr.push(merged);
+    });
+    return { nodes: lists.inventory_nodes, hots: lists.interior_hotspots };
+  }
+  function _scnOverlayScene(row) {
+    if (!row) return row;
+    var out = row;
+    _scnPending().forEach(function (e) {
+      var pl = e.payload;
+      if (pl.table === 'interior_scenes' && pl.id === row.id && pl.method === 'PATCH') out = Object.assign({}, out, pl.body);
+    });
+    return out;
+  }
+  // a node removed while hotspots made offline still point at it: those hotspots can never be inserted
+  function _dropPendingHotspotsFor(nodeId) {
+    _scnPending().forEach(function (e) {
+      var pl = e.payload;
+      if (pl.table === 'interior_hotspots' && pl.method === 'POST' && pl.body && pl.body.target_id === nodeId) {
+        global.pendingRemove(e.pk);
+        _hots = _hots.filter(function (h) { return h.row.id !== pl.id; });
+      }
+    });
+  }
+
+  function _netErr() { return { msg: navigator.onLine === false ? 'ოფლაინ — სცენებში ცვლილება ჯერ მხოლოდ ინტერნეტით შეიძლება' : 'ქსელის შეცდომა' }; }
+
+  // Download every scene of this map (rows + nodes + hotspots + background image) for offline use.
+  // Images already stored are skipped, so after the first run it only costs a few small requests.
+  var _pfBusy = false;
+  async function scenesPrefetch(force) {
+    if (_pfBusy || navigator.onLine === false) return 0;
+    var tsKey = 'mdelo_scn_pf_' + _MAP_ID;
+    if (!force && Date.now() - (+localStorage.getItem(tsKey) || 0) < 5 * 60 * 1000) return 0;
+    _pfBusy = true;
+    var freshImgs = 0;
+    try {
+      var r = await fetch(SUPA_URL + '/rest/v1/interior_scenes?map_id=eq.' + encodeURIComponent(_MAP_ID), { headers: _headers() });
+      if (!r.ok) return 0;
+      var scenes = await r.json();
+      if (!Array.isArray(scenes)) return 0;
+      var keep = {};
+      for (var i = 0; i < scenes.length; i++) {
+        var sc = scenes[i];
+        keep[sc.id] = 1;
+        var nodes = await _fetchNodes(sc.id), hots = await _fetchHotspots(sc.id);
+        if (nodes && hots) { var pov = _scnOverlay(sc.id, nodes, hots); _scnSave(_scnOverlayScene(sc), pov.nodes, pov.hots); }
+        if (await _cacheImage(sc.background_image_url)) freshImgs++;
+      }
+      if (scenes.length) {   // drop copies of scenes that no longer exist (deleted/renamed elsewhere)
+        var idx = _scnIdx();
+        Object.keys(idx).forEach(function (id) { if (!keep[id]) { try { localStorage.removeItem(_scnKey(id)); } catch (e) {} delete idx[id]; } });
+        try { localStorage.setItem(_scnIdxKey(), JSON.stringify(idx)); } catch (e) {}
+      }
+      try { localStorage.setItem(tsKey, String(Date.now())); } catch (e) {}
+      if (freshImgs) _say('tdm', '📴 ოფლაინისთვის შენახულია ' + freshImgs + ' სცენის სურათი');
+      return scenes.length;
+    } catch (e) { return 0; } finally { _pfBusy = false; }
   }
   async function _fetchNodeById(id) {
     try {
@@ -592,8 +737,19 @@
     if (!scene) return false;
     _scene = scene;
     var nodeRows = await _fetchNodes(scene.id);
-    _nodes = new Map(nodeRows.map(function (n) { return [n.id, n]; }));
     var hotRows = await _fetchHotspots(scene.id);
+    if (nodeRows && hotRows) {
+      var ovOn = _scnOverlay(scene.id, nodeRows, hotRows);   // + edits still waiting in the queue
+      nodeRows = ovOn.nodes; hotRows = ovOn.hots;
+      _scnSave(scene, nodeRows, hotRows);   // keep the offline copy fresh
+      _cacheImage(scene.background_image_url);
+    } else {
+      var snap = _scnLoad(scene.id);   // no network (or server trouble): use the saved copy
+      var ovOff = _scnOverlay(scene.id, (snap && snap.nodes) || nodeRows || [], (snap && snap.hots) || hotRows || []);
+      nodeRows = ovOff.nodes; hotRows = ovOff.hots;
+      if (snap) _say('tdm', '📴 ოფლაინ — სცენა შენახული ასლიდან (ცვლილებები რიგში დგება)');
+    }
+    _nodes = new Map(nodeRows.map(function (n) { return [n.id, n]; }));
     _hots = hotRows.map(function (h) {
       var pts = Array.isArray(h.polygon_points) ? h.polygon_points : [];
       return { row: h, points: pts, area: _polyArea(pts) };
@@ -630,7 +786,7 @@
       });
       if (!r.ok) { var t = await r.text().catch(function () { return ''; }); return { msg: 'HTTP ' + r.status + ' ' + t.slice(0, 150) }; }
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return _netErr(); }
   }
   async function sceneDelete(name) {
     name = String(name || '').trim();
@@ -658,16 +814,29 @@
         if (urls.length) await global.mdMediaDelete(urls);
       }
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return _netErr(); }
   }
   async function sceneRename(oldName, newName) {
+    var queued = function () {
+      var row = _scnLocalRow('title_ka=eq.' + encodeURIComponent(oldName));
+      if (!row) return { msg: 'სცენა ვერ მოიძებნა: ' + oldName };
+      if (!_isUuid(row.id) || typeof global.pendingAdd !== 'function') return _netErr();
+      if (_scnLocalRow('title_ka=eq.' + encodeURIComponent(newName))) return { msg: 'ასეთი სცენა უკვე არსებობს: ' + newName };
+      _scnQueue('interior_scenes', row.id, row.id, 'PATCH', { title_ka: newName }, 'სცენა: ' + oldName + ' → ' + newName);
+      var snap = _scnLoad(row.id);   // keep the saved copy and its name index in step
+      if (snap) _scnSave(Object.assign({}, snap.scene, { title_ka: newName }), snap.nodes, snap.hots);
+      if (_scene && _scene.id === row.id) _scene.title_ka = newName;
+      _qNote();
+      return true;
+    };
+    if (_offlineNow()) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/interior_scenes?map_id=eq.' + encodeURIComponent(_MAP_ID) + '&title_ka=eq.' + encodeURIComponent(oldName), {
         method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }, _authHdr()),
         body: JSON.stringify({ title_ka: newName })
       });
       return r.ok ? true : { msg: 'HTTP ' + r.status };
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return queued(); }
   }
   async function sceneSetBackground(name) {
     if (typeof global.mdMediaOpen !== 'function') return { msg: 'mdMediaOpen ვერ მოიძებნა (upload.js?)' };
@@ -685,23 +854,34 @@
         var im = document.getElementById('isImg'); if (im) im.src = img.url;
       }
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return _netErr(); }
   }
 
   async function nodeAdd(name, instruction) {
     var err = _requireOpenScene(); if (err) return { msg: err };
     name = String(name || '').trim();
     if (!name) return { msg: 'სახელი ცარიელია' };
+    var row = { scene_id: _scene.id, title_ka: name, instruction_ka: instruction || null };
+    if (_isUuid(_scene.id)) row.id = _newId();   // client-made id: a replay of the same insert can never duplicate
+    var queued = function () {
+      if (!_canQueue()) return _netErr();
+      if (_findNode(name)) return { msg: 'ასეთი კვანძი უკვე არსებობს ამ სცენაში: ' + name };
+      _nodes.set(row.id, row);
+      _scnQueue('inventory_nodes', row.id, _scene.id, 'POST', row, 'კვანძი: ' + name);
+      _qNote();
+      return true;
+    };
+    if (_offlineNow()) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes', {
         method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHdr()),
-        body: JSON.stringify({ scene_id: _scene.id, title_ka: name, instruction_ka: instruction || null })
+        body: JSON.stringify(row)
       });
       if (!r.ok) return { msg: 'HTTP ' + r.status };
       var rows = await r.json();
       if (rows[0]) _nodes.set(rows[0].id, rows[0]);
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return queued(); }
   }
   // For "/კვანძი სია" — so the user can see what names already exist in the
   // open scene before running "ტექსტი"/"წაშ"/"წერტილი დადება კვანძი".
@@ -728,53 +908,104 @@
     var err = _requireOpenScene(); if (err) return { msg: err };
     var node = _findNode(name);
     if (!node) return { msg: 'კვანძი ვერ მოიძებნა ამ სცენაში: ' + name };
+    var patch = { instruction_ka: ka || null, instruction_en: en || null };
+    var queued = function () {
+      if (!_canQueue()) return _netErr();
+      Object.assign(node, patch);
+      _scnQueue('inventory_nodes', node.id, _scene.id, 'PATCH', patch, 'კვანძის ტექსტი: ' + name);
+      _qNote();
+      return true;
+    };
+    if (_offlineNow() || _hasPending('inventory_nodes', node.id)) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes?id=eq.' + encodeURIComponent(node.id), {
         method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }, _authHdr()),
-        body: JSON.stringify({ instruction_ka: ka || null, instruction_en: en || null })
+        body: JSON.stringify(patch)
       });
       if (!r.ok) return { msg: 'HTTP ' + r.status };
       node.instruction_ka = ka || null; node.instruction_en = en || null;
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return queued(); }
   }
   async function nodeDelete(name) {
     var err = _requireOpenScene(); if (err) return { msg: err };
+    var node = _findNode(name);
+    var queued = function () {
+      if (!node) return { msg: 'კვანძი ვერ მოიძებნა ამ სცენაში: ' + name };
+      if (!_canQueue()) return _netErr();
+      _dropPendingHotspotsFor(node.id);
+      _scnQueue('inventory_nodes', node.id, _scene.id, 'DELETE', null, 'კვანძის წაშლა: ' + name);
+      _nodes.delete(node.id);
+      _qNote();
+      return true;
+    };
+    if (_offlineNow() || (node && _hasPending('inventory_nodes', node.id))) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes?scene_id=eq.' + encodeURIComponent(_scene.id) + '&title_ka=eq.' + encodeURIComponent(name),
         { method: 'DELETE', headers: _authHdr() });
-      return r.ok ? true : { msg: 'HTTP ' + r.status };
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+      if (!r.ok) return { msg: 'HTTP ' + r.status };
+      if (node) _nodes.delete(node.id);
+      return true;
+    } catch (e) { return queued(); }
   }
   async function nodeEdit(name, instruction) {
     var err = _requireOpenScene(); if (err) return { msg: err };
+    var node = _findNode(name);
+    var queued = function () {
+      if (!node) return { msg: 'კვანძი ვერ მოიძებნა ამ სცენაში: ' + name };
+      if (!_canQueue()) return _netErr();
+      node.instruction_ka = instruction;
+      _scnQueue('inventory_nodes', node.id, _scene.id, 'PATCH', { instruction_ka: instruction }, 'კვანძის ტექსტი: ' + name);
+      _qNote();
+      return true;
+    };
+    if (_offlineNow() || (node && _hasPending('inventory_nodes', node.id))) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/inventory_nodes?scene_id=eq.' + encodeURIComponent(_scene.id) + '&title_ka=eq.' + encodeURIComponent(name), {
         method: 'PATCH', headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=minimal' }, _authHdr()),
         body: JSON.stringify({ instruction_ka: instruction })
       });
-      return r.ok ? true : { msg: 'HTTP ' + r.status };
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+      if (!r.ok) return { msg: 'HTTP ' + r.status };
+      if (node) node.instruction_ka = instruction;
+      return true;
+    } catch (e) { return queued(); }
   }
 
   async function _hotspotCreate(kind, target_id, pts) {
     var err = _requireOpenScene(); if (err) return { msg: err };
+    var row = { scene_id: _scene.id, kind: kind, target_id: target_id || null, polygon_points: pts };
+    if (_isUuid(_scene.id)) row.id = _newId();
+    var queued = function () {
+      if (!_canQueue()) return _netErr();
+      _hots.push({ row: row, points: pts, area: _polyArea(pts) });
+      _scnQueue('interior_hotspots', row.id, _scene.id, 'POST', row, 'წერტილი');
+      _qNote();
+      return true;
+    };
+    if (_offlineNow()) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/interior_hotspots', {
         method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }, _authHdr()),
-        body: JSON.stringify({ scene_id: _scene.id, kind: kind, target_id: target_id || null, polygon_points: pts })
+        body: JSON.stringify(row)
       });
       if (!r.ok) { var t = await r.text().catch(function () { return ''; }); return { msg: 'HTTP ' + r.status + ' ' + t.slice(0, 150) }; }
       var rows = await r.json();
       if (rows[0]) _hots.push({ row: rows[0], points: pts, area: _polyArea(pts) });
       return true;
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return queued(); }
   }
   async function _hotspotDeleteRow(id) {
+    var queued = function () {
+      if (!_canQueue()) return _netErr();
+      _scnQueue('interior_hotspots', id, _scene.id, 'DELETE', null, 'წერტილის წაშლა');   // the caller drops it from _hots
+      _qNote();
+      return true;
+    };
+    if (_offlineNow() || _hasPending('interior_hotspots', id)) return queued();
     try {
       var r = await fetch(SUPA_URL + '/rest/v1/interior_hotspots?id=eq.' + encodeURIComponent(id), { method: 'DELETE', headers: _authHdr() });
       return r.ok ? true : { msg: 'HTTP ' + r.status };
-    } catch (e) { return { msg: 'ქსელის შეცდომა' }; }
+    } catch (e) { return queued(); }
   }
 
   // Arm placement mode; the NEXT one or two taps on the stage (see
@@ -847,6 +1078,9 @@
     } catch (e) { return { error: 'ქსელის შეცდომა' }; }
   }
   function interiorSceneClose() {
+    if (_scene && _scnLoad(_scene.id)) {   // in-memory state includes edits made in this visit
+      try { _scnSave(_scene, Array.from(_nodes.values()), _hots.map(function (h) { return h.row; })); } catch (e) {}
+    }
     if (typeof global.closeHsPopup === 'function') global.closeHsPopup();
     if (_dom) _dom.classList.remove('show');
     var _gw = document.getElementById('isGlowWrap'); if (_gw) _gw.classList.remove('flash', 'long');
@@ -855,6 +1089,9 @@
     _placeMode = null; _drawing = false; _drawPath = []; _pending = null; _reviewMode = false;
     _refreshPlaceOverlay(); _renderBanner();
   }
+
+  setTimeout(function () { scenesPrefetch(false); }, 8000);
+  window.addEventListener('online', function () { setTimeout(function () { scenesPrefetch(true); }, 2000); });
 
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && _dom && _dom.classList.contains('show')) interiorSceneClose();
@@ -865,6 +1102,7 @@
   global.sceneEnterByTitle = sceneEnterByTitle;
   global.sceneEnterById = sceneEnterById;
   global.interiorSceneClose = interiorSceneClose;
+  global.scenesPrefetch = scenesPrefetch;   // offline copy of all scenes (runs by itself after load / when the network returns)
   global.interiorSceneIsOpen = function () { return !!_scene; }; // used by terminal.js to route "/დიალოგი" while inside a scene
   global.sceneCreate = sceneCreate;
   global.sceneDelete = sceneDelete;
