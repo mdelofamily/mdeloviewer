@@ -3346,7 +3346,7 @@ async function _gmSaveTodoState(todoId, checked, value) {   // value (optional):
 // menu node). `checked` follows it (value >= 100) so counts / old code keep working. Legacy "progress" items
 // fall back to their stored items_json value until the first change.
 function _gmClampPct(x) { return Math.max(0, Math.min(100, Math.round(Number(x) || 0))); }
-function _gmBarColor(v) { return v > 60 ? '#4ade80' : v > 30 ? '#facc15' : '#f87171'; }
+function _gmBarColor(v) { return v > 80 ? '#4ade80' : v > 60 ? '#a3e635' : v > 40 ? '#facc15' : v > 20 ? '#fb923c' : '#f87171'; }  // 5 steps every 20%: red, orange, yellow, lime, green
 function _gmIsSlider(it) { return !!it && (it.type === 'todo' || it.type === 'progress') && !(it.children && it.children.length); }
 function _gmSliderValue(it) {
   const tw = it && it.id ? _gmTwinLeafOf(it.id) : null; if (tw) it = tw;   // claimed: progress comes from the twin

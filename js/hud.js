@@ -32,7 +32,7 @@
   }
 
   function _clamp(v) { return Math.max(0, Math.min(100, Math.round(Number(v) || 0))); }
-  function _color(v) { return v > 60 ? '#4ade80' : v > 30 ? '#facc15' : '#f87171'; }
+  function _color(v) { return v > 80 ? '#4ade80' : v > 60 ? '#a3e635' : v > 40 ? '#facc15' : v > 20 ? '#fb923c' : '#f87171'; }  // 5 steps every 20%: red, orange, yellow, lime, green
 
   // ── HUD storage: local (this device only), per user + map ──
   // { active: name | null, huds: [ { name, items: [leaf id, ...] } ] }
